@@ -3,12 +3,68 @@ pub mod scrubber;
 
 use std::borrow::Cow;
 use std::io::ErrorKind;
+use std::process::ExitStatus;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
-use crate::error::Result;
+use crate::error::{McprunError, Result};
+use crate::policy::RunPolicy;
+use crate::supervisor::{self, SupervisedChild};
 use scrubber::SecretScrubber;
+
+const STDIN_EOF_GRACE_PERIOD: Duration = Duration::from_millis(15);
+
+pub async fn run(policy: &RunPolicy) -> Result<ExitStatus> {
+    let scrubber = Arc::new(SecretScrubber::new(&policy.allowed_env_vars));
+    let mut child = SupervisedChild::spawn(policy)?;
+
+    let child_stdin = child
+        .take_stdin()
+        .ok_or_else(|| McprunError::Supervisor("child stdin unavailable".to_string()))?;
+    let child_stdout = child
+        .take_stdout()
+        .ok_or_else(|| McprunError::Supervisor("child stdout unavailable".to_string()))?;
+    let child_stderr = child
+        .take_stderr()
+        .ok_or_else(|| McprunError::Supervisor("child stderr unavailable".to_string()))?;
+
+    let mut stdout_task = tokio::spawn(forward_stdout(
+        child_stdout,
+        tokio::io::stdout(),
+        tokio::io::stderr(),
+        Arc::clone(&scrubber),
+    ));
+    let mut stderr_task = tokio::spawn(forward_stderr(
+        child_stderr,
+        tokio::io::stderr(),
+        Arc::clone(&scrubber),
+    ));
+    let mut stdin_task = tokio::spawn(forward_stdin(tokio::io::stdin(), child_stdin));
+
+    let status = tokio::select! {
+        res = child.wait() => {
+            stdin_task.abort();
+            res?
+        }
+        _ = &mut stdin_task => {
+            match tokio::time::timeout(STDIN_EOF_GRACE_PERIOD, child.wait()).await {
+                Ok(res) => res?,
+                Err(_) => child.terminate().await?,
+            }
+        }
+        _ = supervisor::shutdown_signal() => {
+            stdin_task.abort();
+            child.terminate().await?
+        }
+    };
+
+    let _ = (&mut stdout_task).await;
+    let _ = (&mut stderr_task).await;
+
+    Ok(status)
+}
 
 pub async fn forward_stdin<R, W>(reader: R, mut writer: W) -> Result<()>
 where

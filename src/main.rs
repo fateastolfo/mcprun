@@ -5,13 +5,15 @@ mod policy;
 mod proxy;
 mod supervisor;
 
+use std::os::unix::process::ExitStatusExt;
 use std::process::ExitCode;
 
 use clap::Parser;
 use cli::{Cli, Commands};
 use policy::RunPolicy;
 
-fn main() -> ExitCode {
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
     let cli = Cli::parse();
     let Commands::Run(args) = cli.command;
     logging::init(args.verbose);
@@ -24,11 +26,19 @@ fn main() -> ExitCode {
         }
     };
 
-    tracing::debug!(
-        command = %policy.command,
-        env_count = policy.allowed_env_vars.len(),
-        "policy initialized"
-    );
-
-    ExitCode::SUCCESS
+    match proxy::run(&policy).await {
+        Ok(status) => {
+            if let Some(code) = status.code() {
+                ExitCode::from(code as u8)
+            } else if let Some(sig) = status.signal() {
+                ExitCode::from((128 + sig) as u8)
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "execution failed");
+            ExitCode::FAILURE
+        }
+    }
 }
