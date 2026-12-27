@@ -1,3 +1,6 @@
+mod logging;
+
 fn main() {
-    println!("Hello, world!");
+    logging::init(false);
+    tracing::debug!("mcprun initialized");
 }
