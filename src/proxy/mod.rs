@@ -100,6 +100,38 @@ where
     Ok(())
 }
 
+pub async fn forward_stderr<R, E>(
+    reader: R,
+    mut stderr_writer: E,
+    scrubber: Arc<SecretScrubber>,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    E: AsyncWrite + Unpin,
+{
+    let mut reader = BufReader::new(reader);
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let bytes_read = reader.read_line(&mut line).await?;
+        if bytes_read == 0 {
+            break;
+        }
+
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        let scrubbed = scrubber.scrub(trimmed);
+        if let Err(err) = write_frame(&mut stderr_writer, &scrubbed).await {
+            if err.kind() == ErrorKind::BrokenPipe {
+                break;
+            }
+            return Err(err.into());
+        }
+    }
+
+    Ok(())
+}
+
 async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &str) -> std::io::Result<()> {
     writer.write_all(frame.as_bytes()).await?;
     writer.write_all(b"\n").await?;
@@ -189,5 +221,31 @@ mod tests {
         let mut err = String::new();
         stderr_read.read_to_string(&mut err).await.unwrap();
         assert_eq!(err, "banner with [REDACTED:API_KEY]\n");
+    }
+
+    #[tokio::test]
+    async fn forward_stderr_scrubs_secrets_line_by_line() {
+        let mut env = HashMap::new();
+        env.insert("DB_PASS".to_string(), "s3cr3t!".to_string());
+        let scrubber = Arc::new(SecretScrubber::new(&env));
+
+        let (child_write, child_read) = tokio::io::duplex(4096);
+        let (stderr_write, mut stderr_read) = tokio::io::duplex(4096);
+
+        let task = tokio::spawn(forward_stderr(child_read, stderr_write, scrubber));
+
+        let mut writer = child_write;
+        writer
+            .write_all(b"connecting with s3cr3t!\nready\r\n")
+            .await
+            .unwrap();
+        writer.shutdown().await.unwrap();
+        drop(writer);
+
+        task.await.unwrap().unwrap();
+
+        let mut err = String::new();
+        stderr_read.read_to_string(&mut err).await.unwrap();
+        assert_eq!(err, "connecting with [REDACTED:DB_PASS]\nready\n");
     }
 }
