@@ -1,6 +1,12 @@
+mod cli;
 mod logging;
 
+use clap::Parser;
+use cli::{Cli, Commands};
+
 fn main() {
-    logging::init(false);
-    tracing::debug!("mcprun initialized");
+    let cli = Cli::parse();
+    let Commands::Run(args) = cli.command;
+    logging::init(args.verbose);
+    tracing::debug!(cmd = %args.cmd, "mcprun initialized");
 }
