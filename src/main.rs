@@ -2,6 +2,7 @@ mod cli;
 mod error;
 mod logging;
 mod policy;
+mod supervisor;
 
 use std::process::ExitCode;
 
