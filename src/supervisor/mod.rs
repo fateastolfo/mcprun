@@ -3,23 +3,144 @@ use std::ffi::OsString;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
+use std::time::Duration;
 
+use nix::errno::Errno;
 use nix::sys::resource::{Resource, getrlimit, rlim_t, setrlimit};
+use nix::sys::signal::{Signal, killpg};
 use nix::unistd::{Pid, setpgid};
-use tokio::process::Command;
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::signal::unix::{SignalKind, signal};
 
 use crate::error::{McprunError, Result};
 use crate::policy::RunPolicy;
 
 const MAX_FD_SCAN_LIMIT: i32 = 65_536;
 const DEFAULT_NOFILE_CAP: rlim_t = 4096;
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(25);
 
 #[derive(Clone, Copy)]
 struct ResourceLimits {
     nofile: Option<(rlim_t, rlim_t)>,
     address_space: Option<(rlim_t, rlim_t)>,
     nproc: Option<(rlim_t, rlim_t)>,
+}
+
+pub struct SupervisedChild {
+    child: Child,
+    pgid: Pid,
+    stdin: Option<ChildStdin>,
+    stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
+    exit_status: Option<ExitStatus>,
+}
+
+impl SupervisedChild {
+    pub fn spawn(policy: &RunPolicy) -> Result<Self> {
+        let mut cmd = build_command(policy)?;
+        let mut child = cmd.spawn().map_err(|source| McprunError::Spawn {
+            command: policy.command.clone(),
+            source,
+        })?;
+
+        let raw_pid = child
+            .id()
+            .ok_or_else(|| McprunError::Supervisor("spawned child has no PID".to_string()))?;
+        let pgid = Pid::from_raw(raw_pid as i32);
+
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        Ok(Self {
+            child,
+            pgid,
+            stdin,
+            stdout,
+            stderr,
+            exit_status: None,
+        })
+    }
+
+    pub fn pgid(&self) -> Pid {
+        self.pgid
+    }
+
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.stdin.take()
+    }
+
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.stdout.take()
+    }
+
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.stderr.take()
+    }
+
+    pub async fn wait(&mut self) -> Result<ExitStatus> {
+        if let Some(status) = self.exit_status {
+            return Ok(status);
+        }
+        let status = self.child.wait().await?;
+        self.exit_status = Some(status);
+        Ok(status)
+    }
+
+    pub async fn terminate(&mut self) -> Result<ExitStatus> {
+        if let Some(status) = self.exit_status {
+            return Ok(status);
+        }
+
+        send_group_signal(self.pgid, Signal::SIGTERM);
+
+        match tokio::time::timeout(GRACEFUL_SHUTDOWN_TIMEOUT, self.child.wait()).await {
+            Ok(Ok(status)) => {
+                self.exit_status = Some(status);
+                Ok(status)
+            }
+            Ok(Err(err)) => Err(McprunError::Io(err)),
+            Err(_) => {
+                send_group_signal(self.pgid, Signal::SIGKILL);
+                let status = self.child.wait().await?;
+                self.exit_status = Some(status);
+                Ok(status)
+            }
+        }
+    }
+}
+
+impl Drop for SupervisedChild {
+    fn drop(&mut self) {
+        if self.exit_status.is_none() {
+            send_group_signal(self.pgid, Signal::SIGKILL);
+            let _ = self.child.try_wait();
+        }
+    }
+}
+
+pub async fn shutdown_signal() {
+    let mut sigterm = signal(SignalKind::terminate()).ok();
+
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = async {
+            if let Some(ref mut stream) = sigterm {
+                stream.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {}
+    }
+}
+
+fn send_group_signal(pgid: Pid, sig: Signal) {
+    if let Err(err) = killpg(pgid, sig)
+        && err != Errno::ESRCH
+    {
+        tracing::warn!(pgid = pgid.as_raw(), signal = ?sig, error = %err, "failed to signal process group");
+    }
 }
 
 pub fn resolve_command(command: &str, allowed_env: &HashMap<String, String>) -> Result<PathBuf> {
@@ -166,7 +287,7 @@ fn apply_resource_limits(limits: ResourceLimits) -> io::Result<()> {
         && let Err(err) = setrlimit(Resource::RLIMIT_AS, soft, hard)
     {
         #[cfg(target_os = "macos")]
-        if err != nix::errno::Errno::EINVAL {
+        if err != Errno::EINVAL {
             return Err(io::Error::from_raw_os_error(err as i32));
         }
 
@@ -224,6 +345,8 @@ fn is_executable(path: &Path) -> bool {
 mod tests {
     use super::*;
     use std::os::fd::AsRawFd;
+    use std::time::Instant;
+    use tokio::io::{AsyncBufReadExt, BufReader};
 
     fn policy_for(command: &str, args: Vec<&str>, env: Vec<(&str, &str)>) -> RunPolicy {
         RunPolicy {
@@ -284,16 +407,14 @@ mod tests {
     #[tokio::test]
     async fn pre_exec_places_child_in_own_process_group() {
         let policy = policy_for("cat", vec![], vec![]);
-        let mut cmd = build_command(&policy).unwrap();
-        let mut child = cmd.spawn().unwrap();
-        let child_pid = child.id().unwrap() as i32;
+        let mut supervised = SupervisedChild::spawn(&policy).unwrap();
+        let child_pid = supervised.pgid().as_raw();
         let child_pgid = nix::unistd::getpgid(Some(Pid::from_raw(child_pid)))
             .unwrap()
             .as_raw();
         let parent_pgid = nix::unistd::getpgrp().as_raw();
 
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+        supervised.terminate().await.unwrap();
 
         assert_eq!(child_pid, child_pgid);
         assert_ne!(child_pgid, parent_pgid);
@@ -362,5 +483,49 @@ mod tests {
         let stdout = String::from_utf8(output.stdout).unwrap();
         let reported_procs: u32 = stdout.trim().parse().unwrap();
         assert_eq!(reported_procs, 64);
+    }
+
+    #[tokio::test]
+    async fn terminate_kills_entire_process_group_under_50ms() {
+        let policy = policy_for("sh", vec!["-c", "sleep 60 & echo $!; wait"], vec![]);
+        let mut supervised = SupervisedChild::spawn(&policy).unwrap();
+        let child_pid = supervised.pgid();
+        let stdout = supervised.take_stdout().unwrap();
+
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let grandchild_pid = Pid::from_raw(line.trim().parse::<i32>().unwrap());
+
+        let start = Instant::now();
+        let _ = supervised.terminate().await.unwrap();
+        let elapsed = start.elapsed();
+
+        assert!(elapsed < Duration::from_millis(50));
+        assert_eq!(nix::sys::signal::kill(child_pid, None), Err(Errno::ESRCH));
+        assert_eq!(
+            nix::sys::signal::kill(grandchild_pid, None),
+            Err(Errno::ESRCH)
+        );
+    }
+
+    #[tokio::test]
+    async fn drop_guard_kills_process_group_on_early_drop() {
+        let policy = policy_for("sh", vec!["-c", "sleep 60 & echo $!; wait"], vec![]);
+        let mut supervised = SupervisedChild::spawn(&policy).unwrap();
+        let stdout = supervised.take_stdout().unwrap();
+
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let grandchild_pid = Pid::from_raw(line.trim().parse::<i32>().unwrap());
+
+        drop(supervised);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        assert_eq!(
+            nix::sys::signal::kill(grandchild_pid, None),
+            Err(Errno::ESRCH)
+        );
     }
 }
