@@ -105,4 +105,46 @@ mod tests {
         assert_eq!(result, line);
         assert!(matches!(result, Cow::Borrowed(_)));
     }
+
+    #[test]
+    fn skips_empty_secret_values() {
+        let scrubber = scrubber_from(&[("EMPTY", ""), ("REAL", "secret")]);
+        let result = scrubber.scrub("keep this text and secret");
+        assert_eq!(result, "keep this text and [REDACTED:REAL]");
+
+        let empty_only = scrubber_from(&[("EMPTY", "")]);
+        let clean = empty_only.scrub("unchanged");
+        assert_eq!(clean, "unchanged");
+        assert!(matches!(clean, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn prefers_longest_overlapping_secret() {
+        let scrubber = scrubber_from(&[("SHORT", "abc"), ("LONG", "abcdef")]);
+        let result = scrubber.scrub("token=abcdef");
+        assert_eq!(result, "token=[REDACTED:LONG]");
+    }
+
+    #[test]
+    fn redacts_multiple_secrets_in_single_line() {
+        let scrubber = scrubber_from(&[("FIRST", "alpha123"), ("SECOND", "beta456")]);
+        let result = scrubber.scrub("a=alpha123 b=beta456 c=alpha123");
+        assert_eq!(
+            result,
+            "a=[REDACTED:FIRST] b=[REDACTED:SECOND] c=[REDACTED:FIRST]"
+        );
+    }
+
+    #[test]
+    fn handles_duplicate_secret_values_deterministically() {
+        let scrubber = scrubber_from(&[("ZETA_KEY", "shared_val"), ("ALPHA_KEY", "shared_val")]);
+        let result = scrubber.scrub("leaked shared_val here");
+        assert_eq!(result, "leaked [REDACTED:ALPHA_KEY] here");
+    }
+
+    #[test]
+    fn is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<SecretScrubber>();
+    }
 }
