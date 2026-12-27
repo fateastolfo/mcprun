@@ -18,7 +18,7 @@ use crate::policy::RunPolicy;
 
 const MAX_FD_SCAN_LIMIT: i32 = 65_536;
 const DEFAULT_NOFILE_CAP: rlim_t = 4096;
-const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(25);
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Copy)]
 struct ResourceLimits {

@@ -14,7 +14,7 @@ use crate::policy::RunPolicy;
 use crate::supervisor::{self, SupervisedChild};
 use scrubber::SecretScrubber;
 
-const STDIN_EOF_GRACE_PERIOD: Duration = Duration::from_millis(15);
+const STDIN_EOF_GRACE_PERIOD: Duration = Duration::from_millis(25);
 
 pub async fn run(policy: &RunPolicy) -> Result<ExitStatus> {
     let scrubber = Arc::new(SecretScrubber::new(&policy.allowed_env_vars));
