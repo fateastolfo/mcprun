@@ -1,4 +1,6 @@
-use clap::{ArgAction, Args, Parser, Subcommand};
+use std::path::PathBuf;
+
+use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Parser)]
 #[command(name = "mcprun", version, about)]
@@ -12,6 +14,13 @@ pub enum Commands {
     Run(RunArgs),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ProfileArg {
+    Uvx,
+    Npx,
+    None,
+}
+
 #[derive(Debug, Args)]
 pub struct RunArgs {
     #[arg(
@@ -21,6 +30,21 @@ pub struct RunArgs {
         action = ArgAction::Append
     )]
     pub env: Vec<(String, String)>,
+
+    #[arg(long = "allow-read", value_name = "PATH", action = ArgAction::Append)]
+    pub allow_read: Vec<PathBuf>,
+
+    #[arg(long = "allow-write", value_name = "PATH", action = ArgAction::Append)]
+    pub allow_write: Vec<PathBuf>,
+
+    #[arg(long = "deny-net")]
+    pub deny_net: bool,
+
+    #[arg(long = "profile", value_enum, value_name = "PROFILE")]
+    pub profile: Option<ProfileArg>,
+
+    #[arg(long = "unsafe-allow-sensitive")]
+    pub unsafe_allow_sensitive: bool,
 
     #[arg(long, value_name = "MB")]
     pub max_memory_mb: Option<u64>,
@@ -99,6 +123,86 @@ mod tests {
         assert!(!args.verbose);
         assert_eq!(args.max_memory_mb, None);
         assert_eq!(args.max_processes, None);
+        assert!(args.allow_read.is_empty());
+        assert!(args.allow_write.is_empty());
+        assert!(!args.deny_net);
+        assert_eq!(args.profile, None);
+        assert!(!args.unsafe_allow_sensitive);
+    }
+
+    #[test]
+    fn parses_sandbox_flags_with_env_and_command() {
+        let cli = Cli::try_parse_from([
+            "mcprun",
+            "run",
+            "--allow-read",
+            "./docs",
+            "--allow-read",
+            "/opt/models",
+            "--allow-write",
+            "./workspace",
+            "--allow-write",
+            "./cache",
+            "--deny-net",
+            "--profile",
+            "uvx",
+            "--unsafe-allow-sensitive",
+            "--env",
+            "OPENAI_API_KEY=sk-test",
+            "--",
+            "uvx",
+            "mcp-server-git",
+            "--repository",
+            "./workspace",
+        ])
+        .unwrap();
+
+        let Commands::Run(args) = cli.command;
+        assert_eq!(
+            args.allow_read,
+            vec![PathBuf::from("./docs"), PathBuf::from("/opt/models")]
+        );
+        assert_eq!(
+            args.allow_write,
+            vec![PathBuf::from("./workspace"), PathBuf::from("./cache")]
+        );
+        assert!(args.deny_net);
+        assert_eq!(args.profile, Some(ProfileArg::Uvx));
+        assert!(args.unsafe_allow_sensitive);
+        assert_eq!(
+            args.env,
+            vec![("OPENAI_API_KEY".to_string(), "sk-test".to_string())]
+        );
+        assert_eq!(args.cmd, "uvx");
+        assert_eq!(
+            args.args,
+            vec![
+                "mcp-server-git".to_string(),
+                "--repository".to_string(),
+                "./workspace".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_npx_and_none_profiles() {
+        let npx_cli =
+            Cli::try_parse_from(["mcprun", "run", "--profile", "npx", "--", "node", "app.js"])
+                .unwrap();
+        let Commands::Run(npx_args) = npx_cli.command;
+        assert_eq!(npx_args.profile, Some(ProfileArg::Npx));
+
+        let none_cli =
+            Cli::try_parse_from(["mcprun", "run", "--profile", "none", "--", "cat"]).unwrap();
+        let Commands::Run(none_args) = none_cli.command;
+        assert_eq!(none_args.profile, Some(ProfileArg::None));
+    }
+
+    #[test]
+    fn rejects_unknown_profile() {
+        let err =
+            Cli::try_parse_from(["mcprun", "run", "--profile", "docker", "--", "cat"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
     }
 
     #[test]

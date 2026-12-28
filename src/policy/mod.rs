@@ -104,6 +104,11 @@ mod tests {
                 ("KEY".to_string(), "first".to_string()),
                 ("KEY".to_string(), "second".to_string()),
             ],
+            allow_read: Vec::new(),
+            allow_write: Vec::new(),
+            deny_net: false,
+            profile: None,
+            unsafe_allow_sensitive: false,
             max_memory_mb: None,
             max_processes: None,
             verbose: false,
@@ -122,6 +127,11 @@ mod tests {
     fn rejects_empty_command() {
         let args = RunArgs {
             env: Vec::new(),
+            allow_read: Vec::new(),
+            allow_write: Vec::new(),
+            deny_net: false,
+            profile: None,
+            unsafe_allow_sensitive: false,
             max_memory_mb: None,
             max_processes: None,
             verbose: false,
@@ -137,6 +147,11 @@ mod tests {
     fn rejects_memory_limit_overflow() {
         let args = RunArgs {
             env: Vec::new(),
+            allow_read: Vec::new(),
+            allow_write: Vec::new(),
+            deny_net: false,
+            profile: None,
+            unsafe_allow_sensitive: false,
             max_memory_mb: Some(u64::MAX),
             max_processes: None,
             verbose: false,
