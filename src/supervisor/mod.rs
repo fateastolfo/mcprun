@@ -274,8 +274,8 @@ fn pre_exec_setup(max_fd: i32, limits: ResourceLimits, sandbox: &PreparedSandbox
         }
     }
 
-    apply_resource_limits(limits)?;
     unsafe { sandbox.apply_pre_exec() }?;
+    apply_resource_limits(limits)?;
     close_fds_above_stdio(max_fd);
 
     Ok(())
@@ -497,6 +497,45 @@ mod tests {
         assert_eq!(reported_procs, 64);
     }
 
+    #[cfg(target_os = "linux")]
+    fn collect_descendant_pids(root_pid: i32) -> Vec<Pid> {
+        let mut children_map: HashMap<i32, Vec<i32>> = HashMap::new();
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                let Ok(pid) = name.parse::<i32>() else {
+                    continue;
+                };
+                if let Ok(stat) = std::fs::read_to_string(entry.path().join("stat"))
+                    && let Some(rparen) = stat.rfind(')')
+                {
+                    let rest = stat[rparen + 1..].trim_start();
+                    let mut fields = rest.split_whitespace();
+                    let _state = fields.next();
+                    if let Some(ppid_str) = fields.next()
+                        && let Ok(ppid) = ppid_str.parse::<i32>()
+                    {
+                        children_map.entry(ppid).or_default().push(pid);
+                    }
+                }
+            }
+        }
+
+        let mut result = Vec::new();
+        let mut queue = vec![root_pid];
+        while let Some(curr) = queue.pop() {
+            if let Some(kids) = children_map.get(&curr) {
+                for &kid in kids {
+                    result.push(Pid::from_raw(kid));
+                    queue.push(kid);
+                }
+            }
+        }
+        result
+    }
+
     #[tokio::test]
     async fn terminate_kills_entire_process_group_under_50ms() {
         let policy = policy_for("sh", vec!["-c", "sleep 60 & echo $!; wait"], vec![]);
@@ -507,12 +546,26 @@ mod tests {
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
         reader.read_line(&mut line).await.unwrap();
-        let grandchild_pid = Pid::from_raw(line.trim().parse::<i32>().unwrap());
+
+        #[cfg(target_os = "linux")]
+        let tracked_pids = {
+            let mut pids = collect_descendant_pids(child_pid.as_raw());
+            pids.push(child_pid);
+            pids
+        };
+        #[cfg(not(target_os = "linux"))]
+        let tracked_pids = vec![
+            child_pid,
+            Pid::from_raw(line.trim().parse::<i32>().unwrap()),
+        ];
 
         let start = Instant::now();
         let _ = supervised.terminate().await.unwrap();
         while start.elapsed() < Duration::from_millis(50) {
-            if nix::sys::signal::kill(grandchild_pid, None) == Err(Errno::ESRCH) {
+            if tracked_pids
+                .iter()
+                .all(|&pid| nix::sys::signal::kill(pid, None) == Err(Errno::ESRCH))
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -520,30 +573,39 @@ mod tests {
         let elapsed = start.elapsed();
 
         assert!(elapsed < Duration::from_millis(50));
-        assert_eq!(nix::sys::signal::kill(child_pid, None), Err(Errno::ESRCH));
-        assert_eq!(
-            nix::sys::signal::kill(grandchild_pid, None),
-            Err(Errno::ESRCH)
-        );
+        for pid in tracked_pids {
+            assert_eq!(nix::sys::signal::kill(pid, None), Err(Errno::ESRCH));
+        }
     }
 
     #[tokio::test]
     async fn drop_guard_kills_process_group_on_early_drop() {
         let policy = policy_for("sh", vec!["-c", "sleep 60 & echo $!; wait"], vec![]);
         let mut supervised = SupervisedChild::spawn(&policy).unwrap();
+        let root_pid = supervised.pgid();
         let stdout = supervised.take_stdout().unwrap();
 
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
         reader.read_line(&mut line).await.unwrap();
-        let grandchild_pid = Pid::from_raw(line.trim().parse::<i32>().unwrap());
+
+        #[cfg(target_os = "linux")]
+        let tracked_pids = {
+            let mut pids = collect_descendant_pids(root_pid.as_raw());
+            pids.push(root_pid);
+            pids
+        };
+        #[cfg(not(target_os = "linux"))]
+        let tracked_pids = vec![
+            root_pid,
+            Pid::from_raw(line.trim().parse::<i32>().unwrap()),
+        ];
 
         drop(supervised);
         tokio::time::sleep(Duration::from_millis(15)).await;
 
-        assert_eq!(
-            nix::sys::signal::kill(grandchild_pid, None),
-            Err(Errno::ESRCH)
-        );
+        for pid in tracked_pids {
+            assert_eq!(nix::sys::signal::kill(pid, None), Err(Errno::ESRCH));
+        }
     }
 }

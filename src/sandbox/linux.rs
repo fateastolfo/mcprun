@@ -1,3 +1,4 @@
+use std::ffi::CStr;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -6,6 +7,7 @@ use landlock::{
     ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, PathBeneath, PathFd,
     Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetError,
 };
+use nix::sched::CloneFlags;
 
 use crate::error::{McprunError, Result};
 use crate::policy::{NetworkMode, SandboxPolicy};
@@ -13,8 +15,19 @@ use crate::sandbox::SandboxDriver;
 
 const MIN_LANDLOCK_KERNEL: (u32, u32) = (5, 13);
 const TARGET_LANDLOCK_ABI: ABI = ABI::V5;
+const LANDLOCK_RULE_PATH_BENEATH: nix::libc::c_int = 1;
 
-const SYSTEM_READ_ONLY_PATHS: [&str; 13] = [
+const PATH_SETGROUPS: &CStr = c"/proc/self/setgroups";
+const PATH_UID_MAP: &CStr = c"/proc/self/uid_map";
+const PATH_GID_MAP: &CStr = c"/proc/self/gid_map";
+const PATH_ROOT: &CStr = c"/";
+const PATH_TMP: &CStr = c"/tmp";
+const FS_TMPFS: &CStr = c"tmpfs";
+const PATH_PROC: &CStr = c"/proc";
+const FS_PROC: &CStr = c"proc";
+const SETGROUPS_DENY: &[u8] = b"deny";
+
+const SYSTEM_READ_ONLY_PATHS: [&str; 12] = [
     "/usr",
     "/lib",
     "/lib64",
@@ -27,7 +40,6 @@ const SYSTEM_READ_ONLY_PATHS: [&str; 13] = [
     "/etc/nsswitch.conf",
     "/etc/localtime",
     "/etc/alternatives",
-    "/proc",
 ];
 
 const DEV_READ_ONLY_PATHS: [&str; 5] = [
@@ -38,6 +50,12 @@ const DEV_READ_ONLY_PATHS: [&str; 5] = [
     "/dev/urandom",
 ];
 
+#[repr(C, packed)]
+struct LandlockPathBeneathAttr {
+    allowed_access: u64,
+    parent_fd: i32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LandlockProbe {
     Available(i32),
@@ -47,13 +65,34 @@ pub enum LandlockProbe {
 
 pub struct LinuxSandbox {
     ruleset_fd: Option<OwnedFd>,
+    ro_access_bits: u64,
+    rw_access_bits: u64,
+    uid_map: String,
+    gid_map: String,
+    deny_net: bool,
 }
 
 impl SandboxDriver for LinuxSandbox {
     fn prepare(policy: &SandboxPolicy) -> Result<Self> {
-        let _abi = ensure_landlock_available()?;
+        let detected_abi = ensure_landlock_available()?;
+        let effective_abi = detected_abi.min(TARGET_LANDLOCK_ABI);
+        let ro_access_bits = AccessFs::from_read(effective_abi).bits();
+        let rw_access_bits = AccessFs::from_all(effective_abi).bits();
         let ruleset_fd = build_landlock_ruleset(policy)?;
-        Ok(Self { ruleset_fd })
+        let uid = nix::unistd::getuid().as_raw();
+        let gid = nix::unistd::getgid().as_raw();
+        let uid_map = format!("0 {uid} 1\n");
+        let gid_map = format!("0 {gid} 1\n");
+        let deny_net = policy.network_mode == NetworkMode::DenyAll;
+
+        Ok(Self {
+            ruleset_fd,
+            ro_access_bits,
+            rw_access_bits,
+            uid_map,
+            gid_map,
+            deny_net,
+        })
     }
 
     unsafe fn apply_pre_exec(&self) -> io::Result<()> {
@@ -63,11 +102,85 @@ impl SandboxDriver for LinuxSandbox {
             return Err(io::Error::last_os_error());
         }
 
+        let mut clone_flags =
+            CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNS | CloneFlags::CLONE_NEWPID;
+        if self.deny_net {
+            clone_flags |= CloneFlags::CLONE_NEWNET;
+        }
+
+        let rc = unsafe { nix::libc::unshare(clone_flags.bits()) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        unsafe {
+            write_proc_file(PATH_SETGROUPS, SETGROUPS_DENY)?;
+            write_proc_file(PATH_UID_MAP, self.uid_map.as_bytes())?;
+            write_proc_file(PATH_GID_MAP, self.gid_map.as_bytes())?;
+        }
+
+        let rc = unsafe {
+            nix::libc::mount(
+                std::ptr::null(),
+                PATH_ROOT.as_ptr(),
+                std::ptr::null(),
+                nix::libc::MS_REC | nix::libc::MS_PRIVATE,
+                std::ptr::null(),
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let rc = unsafe {
+            nix::libc::mount(
+                FS_TMPFS.as_ptr(),
+                PATH_TMP.as_ptr(),
+                FS_TMPFS.as_ptr(),
+                nix::libc::MS_NOSUID | nix::libc::MS_NODEV,
+                std::ptr::null(),
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let child_pid = unsafe { nix::libc::fork() };
+        if child_pid < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if child_pid > 0 {
+            unsafe { run_pid_namespace_shim(child_pid) };
+        }
+
+        let rc = unsafe {
+            nix::libc::prctl(nix::libc::PR_SET_PDEATHSIG, nix::libc::SIGKILL, 0, 0, 0)
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let _ = unsafe {
+            nix::libc::mount(
+                FS_PROC.as_ptr(),
+                PATH_PROC.as_ptr(),
+                FS_PROC.as_ptr(),
+                nix::libc::MS_NOSUID | nix::libc::MS_NODEV | nix::libc::MS_NOEXEC,
+                std::ptr::null(),
+            )
+        };
+
         if let Some(ref fd) = self.ruleset_fd {
+            let raw_ruleset_fd = fd.as_raw_fd();
+            unsafe {
+                add_mounted_landlock_rule(raw_ruleset_fd, PATH_TMP, self.rw_access_bits)?;
+                add_mounted_landlock_rule(raw_ruleset_fd, PATH_PROC, self.ro_access_bits)?;
+            }
+
             let rc = unsafe {
                 nix::libc::syscall(
                     nix::libc::SYS_landlock_restrict_self,
-                    fd.as_raw_fd(),
+                    raw_ruleset_fd,
                     0u32,
                 )
             };
@@ -78,6 +191,123 @@ impl SandboxDriver for LinuxSandbox {
 
         Ok(())
     }
+}
+
+unsafe fn add_mounted_landlock_rule(
+    ruleset_fd: i32,
+    path: &CStr,
+    allowed_access: u64,
+) -> io::Result<()> {
+    let path_fd = unsafe { nix::libc::open(path.as_ptr(), nix::libc::O_PATH | nix::libc::O_CLOEXEC) };
+    if path_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let attr = LandlockPathBeneathAttr {
+        allowed_access,
+        parent_fd: path_fd,
+    };
+
+    let rc = unsafe {
+        nix::libc::syscall(
+            nix::libc::SYS_landlock_add_rule,
+            ruleset_fd,
+            LANDLOCK_RULE_PATH_BENEATH,
+            &attr as *const LandlockPathBeneathAttr,
+            0u32,
+        )
+    };
+    let err = io::Error::last_os_error();
+    unsafe {
+        nix::libc::close(path_fd);
+    }
+
+    if rc != 0 {
+        return Err(err);
+    }
+    Ok(())
+}
+
+unsafe fn write_proc_file(path: &CStr, data: &[u8]) -> io::Result<()> {
+    let fd = unsafe { nix::libc::open(path.as_ptr(), nix::libc::O_WRONLY | nix::libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let mut written = 0;
+    while written < data.len() {
+        let rc = unsafe {
+            nix::libc::write(
+                fd,
+                data[written..].as_ptr().cast(),
+                data.len() - written,
+            )
+        };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            unsafe {
+                nix::libc::close(fd);
+            }
+            return Err(err);
+        }
+        written += rc as usize;
+    }
+
+    unsafe {
+        nix::libc::close(fd);
+    }
+    Ok(())
+}
+
+unsafe fn run_pid_namespace_shim(child_pid: nix::libc::pid_t) -> ! {
+    unsafe {
+        nix::libc::signal(nix::libc::SIGTERM, nix::libc::SIG_IGN);
+        nix::libc::signal(nix::libc::SIGINT, nix::libc::SIG_IGN);
+        nix::libc::close(0);
+        nix::libc::close(1);
+        nix::libc::close(2);
+        let rc = nix::libc::syscall(
+            nix::libc::SYS_close_range,
+            3 as nix::libc::c_uint,
+            u32::MAX,
+            0 as nix::libc::c_uint,
+        );
+        if rc != 0 {
+            let mut fd = 3;
+            while fd < 1024 {
+                nix::libc::close(fd);
+                fd += 1;
+            }
+        }
+    }
+
+    let mut status: nix::libc::c_int = 0;
+    loop {
+        let waited = unsafe { nix::libc::waitpid(child_pid, &mut status, 0) };
+        if waited < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            unsafe { nix::libc::_exit(1) };
+        }
+        break;
+    }
+
+    if nix::libc::WIFEXITED(status) {
+        unsafe { nix::libc::_exit(nix::libc::WEXITSTATUS(status)) };
+    }
+    if nix::libc::WIFSIGNALED(status) {
+        let sig = nix::libc::WTERMSIG(status);
+        unsafe {
+            nix::libc::signal(sig, nix::libc::SIG_DFL);
+            nix::libc::raise(sig);
+            nix::libc::_exit(128 + sig);
+        }
+    }
+    unsafe { nix::libc::_exit(1) };
 }
 
 fn build_landlock_ruleset(policy: &SandboxPolicy) -> Result<Option<OwnedFd>> {
@@ -126,9 +356,6 @@ fn build_landlock_ruleset(policy: &SandboxPolicy) -> Result<Option<OwnedFd>> {
     created = add_path_rule_if_exists(created, Path::new("/dev/null"), rw_dev_access)?;
 
     let mut seen_rw: Vec<PathBuf> = Vec::new();
-    if let Ok(canon_tmp) = std::fs::canonicalize("/tmp") {
-        seen_rw.push(canon_tmp);
-    }
     for path in &policy.read_write_paths {
         if !seen_rw.contains(path) {
             seen_rw.push(path.clone());
@@ -361,6 +588,9 @@ mod tests {
 
         let sandbox = LinuxSandbox::prepare(&policy).unwrap();
         assert!(sandbox.ruleset_fd.is_some());
+        assert!(!sandbox.uid_map.is_empty());
+        assert!(!sandbox.gid_map.is_empty());
+        assert!(sandbox.deny_net);
 
         std::fs::remove_dir_all(&root).unwrap();
     }
