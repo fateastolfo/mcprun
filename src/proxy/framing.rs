@@ -1,10 +1,23 @@
+use std::fmt;
+
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Value;
 
 use crate::error::{McprunError, Result};
 
 pub fn validate_frame(raw_line: &str) -> Result<&str> {
     let frame = strip_line_ending(raw_line)?;
-    parse_value(frame)?;
+    let mut de = serde_json::Deserializer::from_slice(frame.as_bytes());
+    let valid = de
+        .deserialize_any(JsonRpcEnvelopeVisitor)
+        .map_err(|err| McprunError::Framing(format!("invalid JSON: {err}")))?;
+    de.end()
+        .map_err(|err| McprunError::Framing(format!("invalid JSON: {err}")))?;
+    if !valid {
+        return Err(McprunError::Framing(
+            "missing or invalid jsonrpc 2.0 envelope".to_string(),
+        ));
+    }
     Ok(frame)
 }
 
@@ -41,6 +54,204 @@ fn strip_line_ending(raw_line: &str) -> Result<&str> {
     }
 
     Ok(frame)
+}
+
+struct JsonRpcEnvelopeVisitor;
+
+impl<'de> Visitor<'de> for JsonRpcEnvelopeVisitor {
+    type Value = bool;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON-RPC 2.0 object or non-empty batch array")
+    }
+
+    fn visit_map<M>(self, map: M) -> std::result::Result<bool, M::Error>
+    where
+        M: MapAccess<'de>,
+    {
+        JsonRpcObjectVisitor.visit_map(map)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<bool, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut count = 0usize;
+        let mut all_valid = true;
+        while let Some(item_valid) = seq.next_element_seed(JsonRpcObjectSeed)? {
+            count += 1;
+            if !item_valid {
+                all_valid = false;
+            }
+        }
+        Ok(count > 0 && all_valid)
+    }
+}
+
+struct JsonRpcObjectSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for JsonRpcObjectSeed {
+    type Value = bool;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<bool, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(JsonRpcObjectVisitor)
+    }
+}
+
+struct JsonRpcObjectVisitor;
+
+impl<'de> Visitor<'de> for JsonRpcObjectVisitor {
+    type Value = bool;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON-RPC 2.0 object")
+    }
+
+    fn visit_map<M>(self, mut map: M) -> std::result::Result<bool, M::Error>
+    where
+        M: MapAccess<'de>,
+    {
+        let mut has_jsonrpc_2_0 = false;
+        while let Some(key) = map.next_key::<KeyCheck>()? {
+            if matches!(key, KeyCheck::JsonRpc) {
+                let is_2_0 = map.next_value_seed(VersionCheckSeed)?;
+                has_jsonrpc_2_0 = is_2_0;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(has_jsonrpc_2_0)
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> std::result::Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<bool, E> {
+        Ok(false)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> std::result::Result<bool, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(false)
+    }
+}
+
+enum KeyCheck {
+    JsonRpc,
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for KeyCheck {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct KeyVisitor;
+
+        impl<'de> Visitor<'de> for KeyVisitor {
+            type Value = KeyCheck;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object key")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<KeyCheck, E> {
+                if v == "jsonrpc" {
+                    Ok(KeyCheck::JsonRpc)
+                } else {
+                    Ok(KeyCheck::Other)
+                }
+            }
+        }
+
+        deserializer.deserialize_str(KeyVisitor)
+    }
+}
+
+struct VersionCheckSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for VersionCheckSeed {
+    type Value = bool;
+
+    fn deserialize<D>(self, deserializer: D) -> std::result::Result<bool, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct VersionVisitor;
+
+        impl<'de> Visitor<'de> for VersionVisitor {
+            type Value = bool;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("jsonrpc version value")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<bool, E> {
+                Ok(v == "2.0")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<bool, E> {
+                Ok(false)
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<bool, E> {
+                Ok(false)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<bool, E> {
+                Ok(false)
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<bool, E> {
+                Ok(false)
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<bool, E> {
+                Ok(false)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<bool, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(false)
+            }
+
+            fn visit_map<M>(self, mut map: M) -> std::result::Result<bool, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(false)
+            }
+        }
+
+        deserializer.deserialize_any(VersionVisitor)
+    }
 }
 
 fn is_valid_jsonrpc_message(value: &Value) -> bool {
@@ -115,5 +326,6 @@ mod tests {
         assert!(validate_frame("[]").is_err());
         assert!(validate_frame("123").is_err());
         assert!(validate_frame("\n").is_err());
+        assert!(validate_frame(r#"{"jsonrpc":"2.0","id":1} trailing"#).is_err());
     }
 }

@@ -29,13 +29,14 @@ const PATH_PROC: &CStr = c"/proc";
 const FS_PROC: &CStr = c"proc";
 const SETGROUPS_DENY: &[u8] = b"deny";
 
-const SYSTEM_READ_ONLY_PATHS: [&str; 12] = [
+const SYSTEM_READ_ONLY_PATHS: [&str; 13] = [
     "/usr",
     "/lib",
     "/lib64",
     "/bin",
     "/sbin",
-    "/etc/ssl",
+    "/etc/ssl/certs",
+    "/etc/ssl/openssl.cnf",
     "/etc/ld.so.cache",
     "/etc/resolv.conf",
     "/etc/hosts",
@@ -211,10 +212,17 @@ fn build_seccomp_bpf() -> Result<BpfProgram> {
         ))
     })?;
 
-    let blocked_syscalls: [i64; 12] = [
+    let blocked_syscalls: [i64; 21] = [
         nix::libc::SYS_ptrace,
         nix::libc::SYS_mount,
         nix::libc::SYS_umount2,
+        nix::libc::SYS_pivot_root,
+        nix::libc::SYS_open_tree,
+        nix::libc::SYS_move_mount,
+        nix::libc::SYS_fsopen,
+        nix::libc::SYS_fsconfig,
+        nix::libc::SYS_fsmount,
+        nix::libc::SYS_fspick,
         nix::libc::SYS_bpf,
         nix::libc::SYS_kexec_load,
         nix::libc::SYS_kexec_file_load,
@@ -224,6 +232,8 @@ fn build_seccomp_bpf() -> Result<BpfProgram> {
         nix::libc::SYS_io_uring_enter,
         nix::libc::SYS_io_uring_register,
         nix::libc::SYS_keyctl,
+        nix::libc::SYS_add_key,
+        nix::libc::SYS_request_key,
     ];
 
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();

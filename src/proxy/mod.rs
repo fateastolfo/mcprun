@@ -15,6 +15,7 @@ use crate::supervisor::{self, SupervisedChild};
 use scrubber::SecretScrubber;
 
 const STDIN_EOF_GRACE_PERIOD: Duration = Duration::from_millis(25);
+const IO_BUF_CAPACITY: usize = 64 * 1024;
 
 pub async fn run(policy: &SandboxPolicy) -> Result<ExitStatus> {
     let scrubber = Arc::new(SecretScrubber::new(&policy.redacted_env_vars()));
@@ -71,8 +72,9 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut reader = BufReader::new(reader);
-    let mut line = String::new();
+    let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, reader);
+    let mut line = String::with_capacity(4096);
+    let mut out_buf = Vec::with_capacity(4096);
 
     loop {
         line.clear();
@@ -83,7 +85,7 @@ where
 
         match framing::validate_frame(&line) {
             Ok(frame) => {
-                if let Err(err) = write_frame(&mut writer, frame).await {
+                if let Err(err) = write_frame(&mut writer, frame, &mut out_buf).await {
                     if err.kind() == ErrorKind::BrokenPipe {
                         break;
                     }
@@ -112,8 +114,10 @@ where
     W: AsyncWrite + Unpin,
     E: AsyncWrite + Unpin,
 {
-    let mut reader = BufReader::new(reader);
-    let mut line = String::new();
+    let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, reader);
+    let mut line = String::with_capacity(4096);
+    let mut out_buf = Vec::with_capacity(4096);
+    let mut err_buf = Vec::with_capacity(1024);
 
     loop {
         line.clear();
@@ -129,11 +133,11 @@ where
                     && let Err(err) = framing::validate_frame(&scrubbed)
                 {
                     tracing::warn!(error = %err, "quarantined invalid post-redaction stdout frame");
-                    let _ = write_frame(&mut stderr_writer, &scrubbed).await;
+                    let _ = write_frame(&mut stderr_writer, &scrubbed, &mut err_buf).await;
                     continue;
                 }
 
-                if let Err(err) = write_frame(&mut stdout_writer, &scrubbed).await {
+                if let Err(err) = write_frame(&mut stdout_writer, &scrubbed, &mut out_buf).await {
                     if err.kind() == ErrorKind::BrokenPipe {
                         break;
                     }
@@ -144,7 +148,8 @@ where
                 tracing::warn!(error = %err, "quarantined non-json child stdout line to stderr");
                 let trimmed = line.trim_end_matches(['\r', '\n']);
                 let scrubbed = scrubber.scrub(trimmed);
-                if let Err(write_err) = write_frame(&mut stderr_writer, &scrubbed).await
+                if let Err(write_err) =
+                    write_frame(&mut stderr_writer, &scrubbed, &mut err_buf).await
                     && write_err.kind() != ErrorKind::BrokenPipe
                 {
                     return Err(write_err.into());
@@ -165,8 +170,9 @@ where
     R: AsyncRead + Unpin,
     E: AsyncWrite + Unpin,
 {
-    let mut reader = BufReader::new(reader);
+    let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, reader);
     let mut line = String::new();
+    let mut err_buf = Vec::with_capacity(1024);
 
     loop {
         line.clear();
@@ -177,7 +183,7 @@ where
 
         let trimmed = line.trim_end_matches(['\r', '\n']);
         let scrubbed = scrubber.scrub(trimmed);
-        if let Err(err) = write_frame(&mut stderr_writer, &scrubbed).await {
+        if let Err(err) = write_frame(&mut stderr_writer, &scrubbed, &mut err_buf).await {
             if err.kind() == ErrorKind::BrokenPipe {
                 break;
             }
@@ -188,9 +194,16 @@ where
     Ok(())
 }
 
-async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &str) -> std::io::Result<()> {
-    writer.write_all(frame.as_bytes()).await?;
-    writer.write_all(b"\n").await?;
+async fn write_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &str,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    buf.clear();
+    buf.reserve(frame.len() + 1);
+    buf.extend_from_slice(frame.as_bytes());
+    buf.push(b'\n');
+    writer.write_all(buf).await?;
     writer.flush().await
 }
 

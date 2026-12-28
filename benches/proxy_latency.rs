@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 const FRAME_COUNT: usize = 10_000;
 
 fn release_mcprun_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release/mcprun")
+    let target_root = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
+    target_root.join("release/mcprun")
 }
 
 fn build_frames() -> Vec<String> {
