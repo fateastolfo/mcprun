@@ -1,9 +1,11 @@
+pub mod profiles;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::cli::{ProfileArg, RunArgs};
+use crate::cli::RunArgs;
 use crate::error::{McprunError, Result};
 
 const BYTES_PER_MIB: u64 = 1024 * 1024;
@@ -59,7 +61,7 @@ impl SandboxPolicy {
         };
 
         let sensitive = sensitive_bases(home);
-        let read_only_paths = canonicalize_and_validate_paths(
+        let mut read_only_paths = canonicalize_and_validate_paths(
             &args.allow_read,
             args.unsafe_allow_sensitive,
             &sensitive,
@@ -76,11 +78,14 @@ impl SandboxPolicy {
             NetworkMode::AllowAll
         };
 
-        let profile = match args.profile {
-            Some(ProfileArg::Uvx) => Some(RuntimeProfile::Uvx),
-            Some(ProfileArg::Npx) => Some(RuntimeProfile::Npx),
-            Some(ProfileArg::None) | None => None,
-        };
+        let profile = profiles::resolve_profile(args.profile, &args.cmd);
+        if let Some(active_profile) = profile {
+            for path in profiles::profile_read_only_paths(active_profile, home) {
+                if !read_only_paths.contains(&path) {
+                    read_only_paths.push(path);
+                }
+            }
+        }
 
         let mut allowed_env_vars = HashMap::with_capacity(args.env.len());
         for (key, value) in args.env {
@@ -403,5 +408,34 @@ mod tests {
         assert_eq!(policy.read_only_paths, vec![std::fs::canonicalize(&ssh_dir).unwrap()]);
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn auto_detects_profile_and_expands_runtime_paths_in_policy() {
+        let fake_home = make_temp_dir("profile_policy");
+        let uv_dir = fake_home.join(".local/share/uv");
+        std::fs::create_dir_all(&uv_dir).unwrap();
+
+        let args = base_run_args("uvx");
+        let policy = SandboxPolicy::from_run_args_with_home(args, Some(&fake_home)).unwrap();
+        assert_eq!(policy.profile, Some(RuntimeProfile::Uvx));
+        assert!(
+            policy
+                .read_only_paths
+                .contains(&std::fs::canonicalize(&uv_dir).unwrap())
+        );
+
+        let mut none_args = base_run_args("uvx");
+        none_args.profile = Some(crate::cli::ProfileArg::None);
+        let none_policy =
+            SandboxPolicy::from_run_args_with_home(none_args, Some(&fake_home)).unwrap();
+        assert_eq!(none_policy.profile, None);
+        assert!(
+            !none_policy
+                .read_only_paths
+                .contains(&std::fs::canonicalize(&uv_dir).unwrap())
+        );
+
+        std::fs::remove_dir_all(&fake_home).unwrap();
     }
 }
