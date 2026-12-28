@@ -10,7 +10,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use cli::{Cli, Commands};
-use policy::RunPolicy;
+use policy::SandboxPolicy;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -18,7 +18,7 @@ async fn main() -> ExitCode {
     let Commands::Run(args) = cli.command;
     logging::init(args.verbose);
 
-    let policy = match RunPolicy::try_from(args) {
+    let policy = match SandboxPolicy::try_from(args) {
         Ok(policy) => policy,
         Err(err) => {
             tracing::error!(error = %err, "failed to build execution policy");

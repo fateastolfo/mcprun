@@ -14,7 +14,7 @@ use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::error::{McprunError, Result};
-use crate::policy::RunPolicy;
+use crate::policy::SandboxPolicy;
 
 const MAX_FD_SCAN_LIMIT: i32 = 65_536;
 const DEFAULT_NOFILE_CAP: rlim_t = 4096;
@@ -37,7 +37,7 @@ pub struct SupervisedChild {
 }
 
 impl SupervisedChild {
-    pub fn spawn(policy: &RunPolicy) -> Result<Self> {
+    pub fn spawn(policy: &SandboxPolicy) -> Result<Self> {
         let mut cmd = build_command(policy)?;
         let mut child = cmd.spawn().map_err(|source| McprunError::Spawn {
             command: policy.command.clone(),
@@ -180,7 +180,7 @@ pub fn resolve_command(command: &str, allowed_env: &HashMap<String, String>) -> 
     })
 }
 
-pub fn build_command(policy: &RunPolicy) -> Result<Command> {
+pub fn build_command(policy: &SandboxPolicy) -> Result<Command> {
     let resolved = resolve_command(&policy.command, &policy.allowed_env_vars)?;
     let max_fd = query_max_fd();
     let limits = compute_resource_limits(policy);
@@ -213,7 +213,7 @@ fn query_max_fd() -> i32 {
     }
 }
 
-fn compute_resource_limits(policy: &RunPolicy) -> ResourceLimits {
+fn compute_resource_limits(policy: &SandboxPolicy) -> ResourceLimits {
     let nofile = match getrlimit(Resource::RLIMIT_NOFILE) {
         Ok((soft, hard)) => {
             let capped_soft = soft.min(DEFAULT_NOFILE_CAP).min(hard);
@@ -348,8 +348,15 @@ mod tests {
     use std::time::Instant;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
-    fn policy_for(command: &str, args: Vec<&str>, env: Vec<(&str, &str)>) -> RunPolicy {
-        RunPolicy {
+    use crate::policy::NetworkMode;
+
+    fn policy_for(command: &str, args: Vec<&str>, env: Vec<(&str, &str)>) -> SandboxPolicy {
+        SandboxPolicy {
+            read_only_paths: Vec::new(),
+            read_write_paths: Vec::new(),
+            network_mode: NetworkMode::AllowAll,
+            profile: None,
+            unsafe_allow_sensitive: false,
             allowed_env_vars: env
                 .into_iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))

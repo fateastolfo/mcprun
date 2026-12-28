@@ -10,13 +10,13 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::error::{McprunError, Result};
-use crate::policy::RunPolicy;
+use crate::policy::SandboxPolicy;
 use crate::supervisor::{self, SupervisedChild};
 use scrubber::SecretScrubber;
 
 const STDIN_EOF_GRACE_PERIOD: Duration = Duration::from_millis(25);
 
-pub async fn run(policy: &RunPolicy) -> Result<ExitStatus> {
+pub async fn run(policy: &SandboxPolicy) -> Result<ExitStatus> {
     let scrubber = Arc::new(SecretScrubber::new(&policy.allowed_env_vars));
     let mut child = SupervisedChild::spawn(policy)?;
 

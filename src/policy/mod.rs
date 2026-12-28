@@ -1,14 +1,35 @@
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::cli::RunArgs;
+use crate::cli::{ProfileArg, RunArgs};
 use crate::error::{McprunError, Result};
 
 const BYTES_PER_MIB: u64 = 1024 * 1024;
+const SENSITIVE_HOME_DIRS: [&str; 3] = [".ssh", ".aws", ".gnupg"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunPolicy {
+pub enum NetworkMode {
+    DenyAll,
+    AllowAll,
+    AllowLocalhost,
+    AllowHosts(Vec<String>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RuntimeProfile {
+    Uvx,
+    Npx,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxPolicy {
+    pub read_only_paths: Vec<PathBuf>,
+    pub read_write_paths: Vec<PathBuf>,
+    pub network_mode: NetworkMode,
+    pub profile: Option<RuntimeProfile>,
+    pub unsafe_allow_sensitive: bool,
     pub allowed_env_vars: HashMap<String, String>,
     pub max_memory_bytes: Option<u64>,
     pub max_processes: Option<u32>,
@@ -16,10 +37,15 @@ pub struct RunPolicy {
     pub args: Vec<String>,
 }
 
-impl TryFrom<RunArgs> for RunPolicy {
-    type Error = McprunError;
+impl SandboxPolicy {
+    pub fn from_run_args(args: RunArgs) -> Result<Self> {
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self::from_run_args_with_home(args, home.as_deref())
+    }
 
-    fn try_from(args: RunArgs) -> Result<Self> {
+    pub fn from_run_args_with_home(args: RunArgs, home: Option<&Path>) -> Result<Self> {
         if args.cmd.is_empty() {
             return Err(McprunError::Policy("command cannot be empty".to_string()));
         }
@@ -32,12 +58,41 @@ impl TryFrom<RunArgs> for RunPolicy {
             None => None,
         };
 
+        let sensitive = sensitive_bases(home);
+        let read_only_paths = canonicalize_and_validate_paths(
+            &args.allow_read,
+            args.unsafe_allow_sensitive,
+            &sensitive,
+        )?;
+        let read_write_paths = canonicalize_and_validate_paths(
+            &args.allow_write,
+            args.unsafe_allow_sensitive,
+            &sensitive,
+        )?;
+
+        let network_mode = if args.deny_net {
+            NetworkMode::DenyAll
+        } else {
+            NetworkMode::AllowAll
+        };
+
+        let profile = match args.profile {
+            Some(ProfileArg::Uvx) => Some(RuntimeProfile::Uvx),
+            Some(ProfileArg::Npx) => Some(RuntimeProfile::Npx),
+            Some(ProfileArg::None) | None => None,
+        };
+
         let mut allowed_env_vars = HashMap::with_capacity(args.env.len());
         for (key, value) in args.env {
             allowed_env_vars.insert(key, value);
         }
 
         Ok(Self {
+            read_only_paths,
+            read_write_paths,
+            network_mode,
+            profile,
+            unsafe_allow_sensitive: args.unsafe_allow_sensitive,
             allowed_env_vars,
             max_memory_bytes,
             max_processes: args.max_processes,
@@ -47,11 +102,129 @@ impl TryFrom<RunArgs> for RunPolicy {
     }
 }
 
+impl TryFrom<RunArgs> for SandboxPolicy {
+    type Error = McprunError;
+
+    fn try_from(args: RunArgs) -> Result<Self> {
+        Self::from_run_args(args)
+    }
+}
+
+fn canonicalize_and_validate_paths(
+    raw_paths: &[PathBuf],
+    unsafe_allow_sensitive: bool,
+    sensitive: &[PathBuf],
+) -> Result<Vec<PathBuf>> {
+    let mut resolved = Vec::with_capacity(raw_paths.len());
+    for raw in raw_paths {
+        let canonical = std::fs::canonicalize(raw).map_err(|err| {
+            McprunError::Policy(format!(
+                "failed to canonicalize path '{}': {err}",
+                raw.display()
+            ))
+        })?;
+
+        if !unsafe_allow_sensitive {
+            ensure_not_sensitive(&canonical, sensitive)?;
+        }
+
+        if !resolved.contains(&canonical) {
+            resolved.push(canonical);
+        }
+    }
+    Ok(resolved)
+}
+
+fn sensitive_bases(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut bases = Vec::new();
+    let etc = PathBuf::from("/etc");
+    if let Ok(canon_etc) = std::fs::canonicalize(&etc)
+        && canon_etc != etc
+    {
+        bases.push(canon_etc);
+    }
+    bases.push(etc);
+
+    if let Some(home_dir) = home {
+        let canon_home = std::fs::canonicalize(home_dir).unwrap_or_else(|_| home_dir.to_path_buf());
+        for subdir in SENSITIVE_HOME_DIRS {
+            let candidate = canon_home.join(subdir);
+            if let Ok(canon_sub) = std::fs::canonicalize(&candidate)
+                && canon_sub != candidate
+            {
+                bases.push(canon_sub);
+            }
+            bases.push(candidate);
+        }
+    }
+
+    bases
+}
+
+fn ensure_not_sensitive(canonical: &Path, sensitive: &[PathBuf]) -> Result<()> {
+    if canonical == Path::new("/") {
+        return Err(McprunError::Policy(
+            "refusing to grant access to sensitive path '/' without --unsafe-allow-sensitive"
+                .to_string(),
+        ));
+    }
+
+    for base in sensitive {
+        if canonical == base || canonical.starts_with(base) {
+            return Err(McprunError::Policy(format!(
+                "refusing to grant access to sensitive path '{}' without --unsafe-allow-sensitive",
+                canonical.display()
+            )));
+        }
+        if base.starts_with(canonical) {
+            return Err(McprunError::Policy(format!(
+                "refusing to grant access to '{}' because it exposes sensitive path '{}' without --unsafe-allow-sensitive",
+                canonical.display(),
+                base.display()
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cli::{Cli, Commands};
     use clap::Parser;
+    use std::os::unix::fs::symlink;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mcprun_policy_test_{label}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn base_run_args(cmd: &str) -> RunArgs {
+        RunArgs {
+            env: Vec::new(),
+            allow_read: Vec::new(),
+            allow_write: Vec::new(),
+            deny_net: false,
+            profile: None,
+            unsafe_allow_sensitive: false,
+            max_memory_mb: None,
+            max_processes: None,
+            verbose: false,
+            cmd: cmd.to_string(),
+            args: Vec::new(),
+        }
+    }
 
     #[test]
     fn converts_cli_run_args_to_policy() {
@@ -62,6 +235,9 @@ mod tests {
             "API_KEY=secret",
             "--env",
             "FOO=bar",
+            "--deny-net",
+            "--profile",
+            "npx",
             "--max-memory-mb",
             "256",
             "--max-processes",
@@ -74,7 +250,7 @@ mod tests {
         .unwrap();
 
         let Commands::Run(args) = cli.command;
-        let policy = RunPolicy::try_from(args).unwrap();
+        let policy = SandboxPolicy::try_from(args).unwrap();
 
         assert_eq!(policy.allowed_env_vars.len(), 2);
         assert_eq!(
@@ -85,6 +261,9 @@ mod tests {
             policy.allowed_env_vars.get("FOO").map(String::as_str),
             Some("bar")
         );
+        assert_eq!(policy.network_mode, NetworkMode::DenyAll);
+        assert_eq!(policy.profile, Some(RuntimeProfile::Npx));
+        assert!(!policy.unsafe_allow_sensitive);
         assert_eq!(policy.max_memory_bytes, Some(256 * 1024 * 1024));
         assert_eq!(policy.max_processes, Some(16));
         assert_eq!(policy.command, "npx");
@@ -99,24 +278,13 @@ mod tests {
 
     #[test]
     fn duplicate_env_key_uses_last_value() {
-        let args = RunArgs {
-            env: vec![
-                ("KEY".to_string(), "first".to_string()),
-                ("KEY".to_string(), "second".to_string()),
-            ],
-            allow_read: Vec::new(),
-            allow_write: Vec::new(),
-            deny_net: false,
-            profile: None,
-            unsafe_allow_sensitive: false,
-            max_memory_mb: None,
-            max_processes: None,
-            verbose: false,
-            cmd: "env".to_string(),
-            args: Vec::new(),
-        };
+        let mut args = base_run_args("env");
+        args.env = vec![
+            ("KEY".to_string(), "first".to_string()),
+            ("KEY".to_string(), "second".to_string()),
+        ];
 
-        let policy = RunPolicy::try_from(args).unwrap();
+        let policy = SandboxPolicy::try_from(args).unwrap();
         assert_eq!(
             policy.allowed_env_vars.get("KEY").map(String::as_str),
             Some("second")
@@ -125,41 +293,115 @@ mod tests {
 
     #[test]
     fn rejects_empty_command() {
-        let args = RunArgs {
-            env: Vec::new(),
-            allow_read: Vec::new(),
-            allow_write: Vec::new(),
-            deny_net: false,
-            profile: None,
-            unsafe_allow_sensitive: false,
-            max_memory_mb: None,
-            max_processes: None,
-            verbose: false,
-            cmd: String::new(),
-            args: Vec::new(),
-        };
-
-        let err = RunPolicy::try_from(args).unwrap_err();
+        let args = base_run_args("");
+        let err = SandboxPolicy::try_from(args).unwrap_err();
         assert!(matches!(err, McprunError::Policy(_)));
     }
 
     #[test]
     fn rejects_memory_limit_overflow() {
-        let args = RunArgs {
-            env: Vec::new(),
-            allow_read: Vec::new(),
-            allow_write: Vec::new(),
-            deny_net: false,
-            profile: None,
-            unsafe_allow_sensitive: false,
-            max_memory_mb: Some(u64::MAX),
-            max_processes: None,
-            verbose: false,
-            cmd: "cat".to_string(),
-            args: Vec::new(),
-        };
-
-        let err = RunPolicy::try_from(args).unwrap_err();
+        let mut args = base_run_args("cat");
+        args.max_memory_mb = Some(u64::MAX);
+        let err = SandboxPolicy::try_from(args).unwrap_err();
         assert!(matches!(err, McprunError::Policy(_)));
+    }
+
+    #[test]
+    fn canonicalizes_and_deduplicates_allowed_paths() {
+        let root = make_temp_dir("canon");
+        let docs = root.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let link = root.join("docs_link");
+        symlink(&docs, &link).unwrap();
+
+        let mut args = base_run_args("cat");
+        args.allow_read = vec![docs.clone(), link];
+        args.allow_write = vec![docs.clone()];
+
+        let policy = SandboxPolicy::from_run_args_with_home(args, Some(&root)).unwrap();
+        let canon_docs = std::fs::canonicalize(&docs).unwrap();
+        assert_eq!(policy.read_only_paths, vec![canon_docs.clone()]);
+        assert_eq!(policy.read_write_paths, vec![canon_docs]);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rejects_nonexistent_allowed_path() {
+        let mut args = base_run_args("cat");
+        args.allow_read = vec![PathBuf::from("/nonexistent/mcprun/path/does/not/exist")];
+
+        let err = SandboxPolicy::from_run_args_with_home(args, None).unwrap_err();
+        assert!(matches!(err, McprunError::Policy(_)));
+    }
+
+    #[test]
+    fn rejects_symlink_to_etc_shadow_unless_unsafe_override() {
+        let root = make_temp_dir("etc_shadow");
+        let shadow_link = root.join("shadow_link");
+        if Path::new("/etc/shadow").exists() {
+            symlink("/etc/shadow", &shadow_link).unwrap();
+        } else {
+            symlink("/etc/passwd", &shadow_link).unwrap();
+        }
+
+        let mut blocked_args = base_run_args("cat");
+        blocked_args.allow_read = vec![shadow_link.clone()];
+        let err = SandboxPolicy::from_run_args_with_home(blocked_args, Some(&root)).unwrap_err();
+        assert!(matches!(err, McprunError::Policy(_)));
+
+        let mut allowed_args = base_run_args("cat");
+        allowed_args.allow_read = vec![shadow_link];
+        allowed_args.unsafe_allow_sensitive = true;
+        let policy = SandboxPolicy::from_run_args_with_home(allowed_args, Some(&root)).unwrap();
+        assert_eq!(policy.read_only_paths.len(), 1);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rejects_symlink_to_sensitive_home_dirs_unless_unsafe_override() {
+        let root = make_temp_dir("home_ssh");
+        let fake_home = root.join("home");
+        let ssh_dir = fake_home.join(".ssh");
+        let aws_dir = fake_home.join(".aws");
+        let gnupg_dir = fake_home.join(".gnupg");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::create_dir_all(&aws_dir).unwrap();
+        std::fs::create_dir_all(&gnupg_dir).unwrap();
+
+        let ssh_link = root.join("ssh_link");
+        symlink(&ssh_dir, &ssh_link).unwrap();
+
+        for target in [
+            ssh_link.clone(),
+            aws_dir,
+            gnupg_dir,
+            fake_home.clone(),
+            PathBuf::from("/"),
+            PathBuf::from("/etc"),
+        ] {
+            let mut args = base_run_args("cat");
+            args.allow_read = vec![target];
+            let err =
+                SandboxPolicy::from_run_args_with_home(args, Some(&fake_home)).unwrap_err();
+            assert!(matches!(err, McprunError::Policy(_)));
+        }
+
+        let mut write_args = base_run_args("cat");
+        write_args.allow_write = vec![ssh_link.clone()];
+        assert!(matches!(
+            SandboxPolicy::from_run_args_with_home(write_args, Some(&fake_home)),
+            Err(McprunError::Policy(_))
+        ));
+
+        let mut allowed_args = base_run_args("cat");
+        allowed_args.allow_read = vec![ssh_link];
+        allowed_args.unsafe_allow_sensitive = true;
+        let policy =
+            SandboxPolicy::from_run_args_with_home(allowed_args, Some(&fake_home)).unwrap();
+        assert_eq!(policy.read_only_paths, vec![std::fs::canonicalize(&ssh_dir).unwrap()]);
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
