@@ -275,8 +275,8 @@ fn pre_exec_setup(max_fd: i32, limits: ResourceLimits, sandbox: &PreparedSandbox
     }
 
     apply_resource_limits(limits)?;
-    close_fds_above_stdio(max_fd);
     unsafe { sandbox.apply_pre_exec() }?;
+    close_fds_above_stdio(max_fd);
 
     Ok(())
 }

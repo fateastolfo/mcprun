@@ -1,12 +1,42 @@
 use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
 
-use landlock::{ABI, Access, AccessFs, CompatLevel, Compatible, Ruleset, RulesetAttr};
+use landlock::{
+    ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, PathBeneath, PathFd,
+    Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetError,
+};
 
 use crate::error::{McprunError, Result};
-use crate::policy::SandboxPolicy;
+use crate::policy::{NetworkMode, SandboxPolicy};
 use crate::sandbox::SandboxDriver;
 
 const MIN_LANDLOCK_KERNEL: (u32, u32) = (5, 13);
+const TARGET_LANDLOCK_ABI: ABI = ABI::V5;
+
+const SYSTEM_READ_ONLY_PATHS: [&str; 13] = [
+    "/usr",
+    "/lib",
+    "/lib64",
+    "/bin",
+    "/sbin",
+    "/etc/ssl",
+    "/etc/ld.so.cache",
+    "/etc/resolv.conf",
+    "/etc/hosts",
+    "/etc/nsswitch.conf",
+    "/etc/localtime",
+    "/etc/alternatives",
+    "/proc",
+];
+
+const DEV_READ_ONLY_PATHS: [&str; 5] = [
+    "/dev",
+    "/dev/zero",
+    "/dev/full",
+    "/dev/random",
+    "/dev/urandom",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LandlockProbe {
@@ -15,17 +45,143 @@ pub enum LandlockProbe {
     NotImplemented,
 }
 
-pub struct LinuxSandbox;
+pub struct LinuxSandbox {
+    ruleset_fd: Option<OwnedFd>,
+}
 
 impl SandboxDriver for LinuxSandbox {
-    fn prepare(_policy: &SandboxPolicy) -> Result<Self> {
+    fn prepare(policy: &SandboxPolicy) -> Result<Self> {
         let _abi = ensure_landlock_available()?;
-        Ok(Self)
+        let ruleset_fd = build_landlock_ruleset(policy)?;
+        Ok(Self { ruleset_fd })
     }
 
     unsafe fn apply_pre_exec(&self) -> io::Result<()> {
+        let rc =
+            unsafe { nix::libc::prctl(nix::libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        if let Some(ref fd) = self.ruleset_fd {
+            let rc = unsafe {
+                nix::libc::syscall(
+                    nix::libc::SYS_landlock_restrict_self,
+                    fd.as_raw_fd(),
+                    0u32,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+
         Ok(())
     }
+}
+
+fn build_landlock_ruleset(policy: &SandboxPolicy) -> Result<Option<OwnedFd>> {
+    let mut ruleset = Ruleset::default()
+        .handle_access(AccessFs::from_all(TARGET_LANDLOCK_ABI))
+        .map_err(map_ruleset_err)?;
+
+    if policy.network_mode == NetworkMode::DenyAll {
+        ruleset = ruleset
+            .handle_access(AccessNet::from_all(ABI::V4))
+            .map_err(map_ruleset_err)?;
+    }
+
+    let mut created = ruleset.create().map_err(map_ruleset_err)?;
+
+    let ro_dir_access = AccessFs::from_read(TARGET_LANDLOCK_ABI);
+    let rw_dir_access = AccessFs::from_all(TARGET_LANDLOCK_ABI);
+    let rw_dev_access = AccessFs::ReadFile | AccessFs::WriteFile;
+
+    let mut seen_ro = Vec::new();
+    for raw in SYSTEM_READ_ONLY_PATHS {
+        if let Ok(canon) = std::fs::canonicalize(raw)
+            && !seen_ro.contains(&canon)
+        {
+            seen_ro.push(canon);
+        }
+    }
+    for path in &policy.read_only_paths {
+        if !seen_ro.contains(path) {
+            seen_ro.push(path.clone());
+        }
+    }
+
+    for path in &seen_ro {
+        created = add_path_rule_if_exists(created, path, ro_dir_access)?;
+    }
+
+    for raw in DEV_READ_ONLY_PATHS {
+        let p = Path::new(raw);
+        if raw == "/dev" {
+            created = add_path_rule_if_exists(created, p, AccessFs::ReadDir | AccessFs::ReadFile)?;
+        } else {
+            created = add_path_rule_if_exists(created, p, AccessFs::ReadFile.into())?;
+        }
+    }
+    created = add_path_rule_if_exists(created, Path::new("/dev/null"), rw_dev_access)?;
+
+    let mut seen_rw: Vec<PathBuf> = Vec::new();
+    if let Ok(canon_tmp) = std::fs::canonicalize("/tmp") {
+        seen_rw.push(canon_tmp);
+    }
+    for path in &policy.read_write_paths {
+        if !seen_rw.contains(path) {
+            seen_rw.push(path.clone());
+        }
+    }
+
+    for path in &seen_rw {
+        created = add_path_rule_if_exists(created, path, rw_dir_access)?;
+    }
+
+    Ok(created.into())
+}
+
+fn add_path_rule_if_exists(
+    created: landlock::RulesetCreated,
+    path: &Path,
+    dir_access: BitFlags<AccessFs>,
+) -> Result<landlock::RulesetCreated> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(created),
+        Err(err) => {
+            return Err(McprunError::Sandbox(format!(
+                "failed to stat Landlock rule path '{}': {err}",
+                path.display()
+            )));
+        }
+    };
+
+    let effective_access = if metadata.is_dir() {
+        dir_access
+    } else {
+        dir_access & AccessFs::from_file(TARGET_LANDLOCK_ABI)
+    };
+
+    if effective_access.is_empty() {
+        return Ok(created);
+    }
+
+    let path_fd = PathFd::new(path).map_err(|err| {
+        McprunError::Sandbox(format!(
+            "failed to open Landlock rule path '{}': {err}",
+            path.display()
+        ))
+    })?;
+
+    created
+        .add_rule(PathBeneath::new(path_fd, effective_access))
+        .map_err(map_ruleset_err)
+}
+
+fn map_ruleset_err(err: RulesetError) -> McprunError {
+    McprunError::Sandbox(format!("Landlock ruleset configuration failed: {err}"))
 }
 
 pub fn ensure_landlock_available() -> Result<ABI> {
@@ -127,6 +283,22 @@ fn format_landlock_unavailable_error(osrelease: Option<&str>, probe: LandlockPro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "mcprun_linux_test_{label}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn parses_kernel_version_strings() {
@@ -163,5 +335,33 @@ mod tests {
     fn detects_landlock_abi_on_supported_linux_kernel() {
         let abi = ensure_landlock_available().unwrap();
         assert!(abi >= ABI::V1);
+    }
+
+    #[test]
+    fn prepares_landlock_ruleset_fd_before_fork() {
+        let root = make_temp_dir("ruleset");
+        let ro_file = root.join("config.txt");
+        let rw_dir = root.join("work");
+        std::fs::write(&ro_file, "ok").unwrap();
+        std::fs::create_dir_all(&rw_dir).unwrap();
+
+        let policy = SandboxPolicy {
+            read_only_paths: vec![std::fs::canonicalize(&ro_file).unwrap()],
+            read_write_paths: vec![std::fs::canonicalize(&rw_dir).unwrap()],
+            network_mode: NetworkMode::DenyAll,
+            profile: None,
+            unsafe_allow_sensitive: false,
+            allowed_env_vars: HashMap::new(),
+            internal_env_keys: Vec::new(),
+            max_memory_bytes: None,
+            max_processes: None,
+            command: "true".to_string(),
+            args: Vec::new(),
+        };
+
+        let sandbox = LinuxSandbox::prepare(&policy).unwrap();
+        assert!(sandbox.ruleset_fd.is_some());
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
