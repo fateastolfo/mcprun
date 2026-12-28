@@ -1,7 +1,11 @@
 use std::path::{Path, PathBuf};
 
 use crate::cli::ProfileArg;
+use crate::error::{McprunError, Result};
 use crate::policy::RuntimeProfile;
+
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
 
 const SYSTEM_TRUST_PATHS: [&str; 3] = ["/etc/ssl/certs", "/etc/ca-certificates", "/etc/resolv.conf"];
 
@@ -20,6 +24,70 @@ const NPX_HOME_PATHS: [&str; 6] = [
     ".nodenv",
     ".npm-global",
 ];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedCache {
+    pub dir: PathBuf,
+    pub env_key: &'static str,
+}
+
+pub fn prepare_scoped_cache(
+    profile: RuntimeProfile,
+    command: &str,
+    args: &[String],
+    home: Option<&Path>,
+) -> Result<ScopedCache> {
+    let (profile_dir, env_key) = match profile {
+        RuntimeProfile::Uvx => ("uv", "UV_CACHE_DIR"),
+        RuntimeProfile::Npx => ("npm", "npm_config_cache"),
+    };
+
+    let server_id = compute_server_id(profile_dir, command, args);
+    let base_dir = match home {
+        Some(home_dir) => home_dir.join(".cache").join("mcprun"),
+        None => std::env::temp_dir().join("mcprun-cache"),
+    };
+    let cache_dir = base_dir.join(profile_dir).join(server_id);
+
+    std::fs::create_dir_all(&cache_dir).map_err(|err| {
+        McprunError::Policy(format!(
+            "failed to create scoped cache directory '{}': {err}",
+            cache_dir.display()
+        ))
+    })?;
+
+    let canonical = std::fs::canonicalize(&cache_dir).map_err(|err| {
+        McprunError::Policy(format!(
+            "failed to canonicalize scoped cache directory '{}': {err}",
+            cache_dir.display()
+        ))
+    })?;
+
+    Ok(ScopedCache {
+        dir: canonical,
+        env_key,
+    })
+}
+
+fn compute_server_id(profile_dir: &str, command: &str, args: &[String]) -> String {
+    let mut hash = FNV1A_OFFSET_BASIS;
+    hash = fnv1a_update(hash, profile_dir.as_bytes());
+    hash = fnv1a_update(hash, &[0]);
+    hash = fnv1a_update(hash, command.as_bytes());
+    for arg in args {
+        hash = fnv1a_update(hash, &[0]);
+        hash = fnv1a_update(hash, arg.as_bytes());
+    }
+    format!("{hash:016x}")
+}
+
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+    hash
+}
 
 pub fn resolve_profile(explicit: Option<ProfileArg>, command: &str) -> Option<RuntimeProfile> {
     match explicit {
@@ -151,6 +219,37 @@ mod tests {
             assert!(uvx_paths.contains(&canon_resolv));
             assert!(npx_paths.contains(&canon_resolv));
         }
+
+        std::fs::remove_dir_all(&fake_home).unwrap();
+    }
+
+    #[test]
+    fn creates_distinct_scoped_caches_per_server_and_profile() {
+        let fake_home = make_temp_dir("scoped_cache");
+        let host_cache = fake_home.join(".cache").join("uv");
+        std::fs::create_dir_all(&host_cache).unwrap();
+
+        let args_a = vec!["mcp-server-git".to_string()];
+        let args_b = vec!["mcp-server-fetch".to_string()];
+
+        let cache_a =
+            prepare_scoped_cache(RuntimeProfile::Uvx, "uvx", &args_a, Some(&fake_home)).unwrap();
+        let cache_a_repeat =
+            prepare_scoped_cache(RuntimeProfile::Uvx, "uvx", &args_a, Some(&fake_home)).unwrap();
+        let cache_b =
+            prepare_scoped_cache(RuntimeProfile::Uvx, "uvx", &args_b, Some(&fake_home)).unwrap();
+        let cache_npm =
+            prepare_scoped_cache(RuntimeProfile::Npx, "npx", &args_a, Some(&fake_home)).unwrap();
+
+        assert_eq!(cache_a, cache_a_repeat);
+        assert_ne!(cache_a.dir, cache_b.dir);
+        assert_ne!(cache_a.dir, cache_npm.dir);
+        assert_eq!(cache_a.env_key, "UV_CACHE_DIR");
+        assert_eq!(cache_npm.env_key, "npm_config_cache");
+        assert!(cache_a.dir.exists());
+        assert!(cache_b.dir.exists());
+        assert!(cache_npm.dir.exists());
+        assert_ne!(cache_a.dir, std::fs::canonicalize(&host_cache).unwrap());
 
         std::fs::remove_dir_all(&fake_home).unwrap();
     }

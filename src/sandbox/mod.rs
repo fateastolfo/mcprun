@@ -64,6 +64,7 @@ mod tests {
             profile: None,
             unsafe_allow_sensitive: false,
             allowed_env_vars: HashMap::new(),
+            internal_env_keys: Vec::new(),
             max_memory_bytes: None,
             max_processes: None,
             command: "true".to_string(),

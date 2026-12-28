@@ -365,6 +365,7 @@ mod tests {
                 .into_iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
+            internal_env_keys: Vec::new(),
             max_memory_bytes: None,
             max_processes: None,
             command: command.to_string(),

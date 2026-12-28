@@ -17,7 +17,7 @@ use scrubber::SecretScrubber;
 const STDIN_EOF_GRACE_PERIOD: Duration = Duration::from_millis(25);
 
 pub async fn run(policy: &SandboxPolicy) -> Result<ExitStatus> {
-    let scrubber = Arc::new(SecretScrubber::new(&policy.allowed_env_vars));
+    let scrubber = Arc::new(SecretScrubber::new(&policy.redacted_env_vars()));
     let mut child = SupervisedChild::spawn(policy)?;
 
     let child_stdin = child

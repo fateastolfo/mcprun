@@ -33,6 +33,7 @@ pub struct SandboxPolicy {
     pub profile: Option<RuntimeProfile>,
     pub unsafe_allow_sensitive: bool,
     pub allowed_env_vars: HashMap<String, String>,
+    pub internal_env_keys: Vec<String>,
     pub max_memory_bytes: Option<u64>,
     pub max_processes: Option<u32>,
     pub command: String,
@@ -40,6 +41,14 @@ pub struct SandboxPolicy {
 }
 
 impl SandboxPolicy {
+    pub fn redacted_env_vars(&self) -> HashMap<String, String> {
+        self.allowed_env_vars
+            .iter()
+            .filter(|(k, _)| !self.internal_env_keys.contains(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
     pub fn from_run_args(args: RunArgs) -> Result<Self> {
         let home = std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
@@ -66,7 +75,7 @@ impl SandboxPolicy {
             args.unsafe_allow_sensitive,
             &sensitive,
         )?;
-        let read_write_paths = canonicalize_and_validate_paths(
+        let mut read_write_paths = canonicalize_and_validate_paths(
             &args.allow_write,
             args.unsafe_allow_sensitive,
             &sensitive,
@@ -78,6 +87,12 @@ impl SandboxPolicy {
             NetworkMode::AllowAll
         };
 
+        let mut allowed_env_vars = HashMap::with_capacity(args.env.len() + 1);
+        for (key, value) in args.env {
+            allowed_env_vars.insert(key, value);
+        }
+
+        let mut internal_env_keys = Vec::new();
         let profile = profiles::resolve_profile(args.profile, &args.cmd);
         if let Some(active_profile) = profile {
             for path in profiles::profile_read_only_paths(active_profile, home) {
@@ -85,11 +100,18 @@ impl SandboxPolicy {
                     read_only_paths.push(path);
                 }
             }
-        }
-
-        let mut allowed_env_vars = HashMap::with_capacity(args.env.len());
-        for (key, value) in args.env {
-            allowed_env_vars.insert(key, value);
+            let scoped =
+                profiles::prepare_scoped_cache(active_profile, &args.cmd, &args.args, home)?;
+            if !read_write_paths.contains(&scoped.dir) {
+                read_write_paths.push(scoped.dir.clone());
+            }
+            if !allowed_env_vars.contains_key(scoped.env_key) {
+                allowed_env_vars.insert(
+                    scoped.env_key.to_string(),
+                    scoped.dir.to_string_lossy().into_owned(),
+                );
+                internal_env_keys.push(scoped.env_key.to_string());
+            }
         }
 
         Ok(Self {
@@ -99,6 +121,7 @@ impl SandboxPolicy {
             profile,
             unsafe_allow_sensitive: args.unsafe_allow_sensitive,
             allowed_env_vars,
+            internal_env_keys,
             max_memory_bytes,
             max_processes: args.max_processes,
             command: args.cmd,
@@ -254,10 +277,14 @@ mod tests {
         ])
         .unwrap();
 
+        let fake_home = make_temp_dir("cli_convert");
         let Commands::Run(args) = cli.command;
-        let policy = SandboxPolicy::try_from(args).unwrap();
+        let policy = SandboxPolicy::from_run_args_with_home(args, Some(&fake_home)).unwrap();
 
-        assert_eq!(policy.allowed_env_vars.len(), 2);
+        assert_eq!(policy.redacted_env_vars().len(), 2);
+        assert_eq!(policy.allowed_env_vars.len(), 3);
+        assert!(policy.allowed_env_vars.contains_key("npm_config_cache"));
+        std::fs::remove_dir_all(&fake_home).unwrap();
         assert_eq!(
             policy.allowed_env_vars.get("API_KEY").map(String::as_str),
             Some("secret")
@@ -434,6 +461,46 @@ mod tests {
             !none_policy
                 .read_only_paths
                 .contains(&std::fs::canonicalize(&uv_dir).unwrap())
+        );
+
+        std::fs::remove_dir_all(&fake_home).unwrap();
+    }
+
+    #[test]
+    fn injects_scoped_cache_dir_and_respects_user_env_override() {
+        let fake_home = make_temp_dir("scoped_policy");
+        let mut args_a = base_run_args("uvx");
+        args_a.args = vec!["server-a".to_string()];
+        let mut args_b = base_run_args("uvx");
+        args_b.args = vec!["server-b".to_string()];
+
+        let policy_a = SandboxPolicy::from_run_args_with_home(args_a, Some(&fake_home)).unwrap();
+        let policy_b = SandboxPolicy::from_run_args_with_home(args_b, Some(&fake_home)).unwrap();
+
+        let cache_a = policy_a.allowed_env_vars.get("UV_CACHE_DIR").unwrap();
+        let cache_b = policy_b.allowed_env_vars.get("UV_CACHE_DIR").unwrap();
+        assert_ne!(cache_a, cache_b);
+        assert!(policy_a.read_write_paths.contains(&PathBuf::from(cache_a)));
+        assert!(policy_b.read_write_paths.contains(&PathBuf::from(cache_b)));
+        assert!(policy_a.redacted_env_vars().is_empty());
+
+        let mut override_args = base_run_args("npx");
+        override_args.env = vec![("npm_config_cache".to_string(), "/custom/npm-cache".to_string())];
+        let override_policy =
+            SandboxPolicy::from_run_args_with_home(override_args, Some(&fake_home)).unwrap();
+        assert_eq!(
+            override_policy
+                .allowed_env_vars
+                .get("npm_config_cache")
+                .map(String::as_str),
+            Some("/custom/npm-cache")
+        );
+        assert_eq!(
+            override_policy
+                .redacted_env_vars()
+                .get("npm_config_cache")
+                .map(String::as_str),
+            Some("/custom/npm-cache")
         );
 
         std::fs::remove_dir_all(&fake_home).unwrap();
