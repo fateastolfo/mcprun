@@ -22,6 +22,9 @@ pub enum McprunError {
     #[error("process supervision error: {0}")]
     Supervisor(String),
 
+    #[error("sandbox error: {0}")]
+    Sandbox(String),
+
     #[error("proxy framing error: {0}")]
     Framing(String),
 
