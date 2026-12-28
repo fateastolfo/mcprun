@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::CStr;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -8,6 +9,7 @@ use landlock::{
     Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetError,
 };
 use nix::sched::CloneFlags;
+use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, SeccompRule, TargetArch};
 
 use crate::error::{McprunError, Result};
 use crate::policy::{NetworkMode, SandboxPolicy};
@@ -65,6 +67,7 @@ pub enum LandlockProbe {
 
 pub struct LinuxSandbox {
     ruleset_fd: Option<OwnedFd>,
+    seccomp_bpf: BpfProgram,
     ro_access_bits: u64,
     rw_access_bits: u64,
     uid_map: String,
@@ -79,6 +82,7 @@ impl SandboxDriver for LinuxSandbox {
         let ro_access_bits = AccessFs::from_read(effective_abi).bits();
         let rw_access_bits = AccessFs::from_all(effective_abi).bits();
         let ruleset_fd = build_landlock_ruleset(policy)?;
+        let seccomp_bpf = build_seccomp_bpf()?;
         let uid = nix::unistd::getuid().as_raw();
         let gid = nix::unistd::getgid().as_raw();
         let uid_map = format!("0 {uid} 1\n");
@@ -87,6 +91,7 @@ impl SandboxDriver for LinuxSandbox {
 
         Ok(Self {
             ruleset_fd,
+            seccomp_bpf,
             ro_access_bits,
             rw_access_bits,
             uid_map,
@@ -189,8 +194,54 @@ impl SandboxDriver for LinuxSandbox {
             }
         }
 
+        seccompiler::apply_filter(&self.seccomp_bpf).map_err(|err| match err {
+            seccompiler::Error::Prctl(io_err) | seccompiler::Error::Seccomp(io_err) => io_err,
+            _ => io::Error::from_raw_os_error(nix::libc::EINVAL),
+        })?;
+
         Ok(())
     }
+}
+
+fn build_seccomp_bpf() -> Result<BpfProgram> {
+    let arch: TargetArch = std::env::consts::ARCH.try_into().map_err(|err| {
+        McprunError::Sandbox(format!(
+            "unsupported architecture '{}' for seccomp-bpf: {err}",
+            std::env::consts::ARCH
+        ))
+    })?;
+
+    let blocked_syscalls: [i64; 12] = [
+        nix::libc::SYS_ptrace,
+        nix::libc::SYS_mount,
+        nix::libc::SYS_umount2,
+        nix::libc::SYS_bpf,
+        nix::libc::SYS_kexec_load,
+        nix::libc::SYS_kexec_file_load,
+        nix::libc::SYS_init_module,
+        nix::libc::SYS_finit_module,
+        nix::libc::SYS_io_uring_setup,
+        nix::libc::SYS_io_uring_enter,
+        nix::libc::SYS_io_uring_register,
+        nix::libc::SYS_keyctl,
+    ];
+
+    let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
+    for syscall_nr in blocked_syscalls {
+        rules.insert(syscall_nr, Vec::new());
+    }
+
+    let filter = SeccompFilter::new(
+        rules,
+        SeccompAction::Allow,
+        SeccompAction::Errno(nix::libc::EPERM as u32),
+        arch,
+    )
+    .map_err(|err| McprunError::Sandbox(format!("failed to build seccomp filter: {err}")))?;
+
+    filter
+        .try_into()
+        .map_err(|err| McprunError::Sandbox(format!("failed to compile seccomp BPF: {err}")))
 }
 
 unsafe fn add_mounted_landlock_rule(
@@ -588,10 +639,17 @@ mod tests {
 
         let sandbox = LinuxSandbox::prepare(&policy).unwrap();
         assert!(sandbox.ruleset_fd.is_some());
+        assert!(!sandbox.seccomp_bpf.is_empty());
         assert!(!sandbox.uid_map.is_empty());
         assert!(!sandbox.gid_map.is_empty());
         assert!(sandbox.deny_net);
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn builds_nonempty_seccomp_bpf_filter_for_host_arch() {
+        let bpf = build_seccomp_bpf().unwrap();
+        assert!(!bpf.is_empty());
     }
 }
