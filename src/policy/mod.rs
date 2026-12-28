@@ -112,6 +112,29 @@ impl SandboxPolicy {
                 );
                 internal_env_keys.push(scoped.env_key.to_string());
             }
+            if !allowed_env_vars.contains_key("HOME") {
+                allowed_env_vars.insert(
+                    "HOME".to_string(),
+                    scoped.dir.to_string_lossy().into_owned(),
+                );
+                internal_env_keys.push("HOME".to_string());
+            }
+            if !allowed_env_vars.contains_key("PATH")
+                && let Some(safe_path) = build_profile_path(&args.cmd)
+            {
+                allowed_env_vars.insert("PATH".to_string(), safe_path);
+                internal_env_keys.push("PATH".to_string());
+            }
+            if network_mode == NetworkMode::DenyAll {
+                let (offline_key, offline_val) = match active_profile {
+                    RuntimeProfile::Uvx => ("UV_OFFLINE", "1"),
+                    RuntimeProfile::Npx => ("npm_config_offline", "true"),
+                };
+                if !allowed_env_vars.contains_key(offline_key) {
+                    allowed_env_vars.insert(offline_key.to_string(), offline_val.to_string());
+                    internal_env_keys.push(offline_key.to_string());
+                }
+            }
         }
 
         Ok(Self {
@@ -136,6 +159,34 @@ impl TryFrom<RunArgs> for SandboxPolicy {
     fn try_from(args: RunArgs) -> Result<Self> {
         Self::from_run_args(args)
     }
+}
+
+fn build_profile_path(command: &str) -> Option<String> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let cmd_path = Path::new(command);
+    if cmd_path.is_absolute()
+        && let Some(parent) = cmd_path.parent()
+    {
+        dirs.push(parent.to_path_buf());
+    } else if let Some(host_path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&host_path) {
+            if dir.join(command).is_file() && !dirs.contains(&dir) {
+                dirs.push(dir);
+                break;
+            }
+        }
+    }
+
+    for sys_dir in ["/usr/local/bin", "/usr/bin", "/bin"] {
+        let p = PathBuf::from(sys_dir);
+        if p.exists() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+
+    std::env::join_paths(dirs)
+        .ok()
+        .map(|s| s.to_string_lossy().into_owned())
 }
 
 fn canonicalize_and_validate_paths(
@@ -282,8 +333,11 @@ mod tests {
         let policy = SandboxPolicy::from_run_args_with_home(args, Some(&fake_home)).unwrap();
 
         assert_eq!(policy.redacted_env_vars().len(), 2);
-        assert_eq!(policy.allowed_env_vars.len(), 3);
         assert!(policy.allowed_env_vars.contains_key("npm_config_cache"));
+        assert_eq!(
+            policy.allowed_env_vars.get("HOME"),
+            policy.allowed_env_vars.get("npm_config_cache")
+        );
         std::fs::remove_dir_all(&fake_home).unwrap();
         assert_eq!(
             policy.allowed_env_vars.get("API_KEY").map(String::as_str),
@@ -501,6 +555,30 @@ mod tests {
                 .get("npm_config_cache")
                 .map(String::as_str),
             Some("/custom/npm-cache")
+        );
+
+        let mut deny_net_uvx = base_run_args("uvx");
+        deny_net_uvx.deny_net = true;
+        let deny_uvx_policy =
+            SandboxPolicy::from_run_args_with_home(deny_net_uvx, Some(&fake_home)).unwrap();
+        assert_eq!(
+            deny_uvx_policy
+                .allowed_env_vars
+                .get("UV_OFFLINE")
+                .map(String::as_str),
+            Some("1")
+        );
+
+        let mut deny_net_npx = base_run_args("npx");
+        deny_net_npx.deny_net = true;
+        let deny_npx_policy =
+            SandboxPolicy::from_run_args_with_home(deny_net_npx, Some(&fake_home)).unwrap();
+        assert_eq!(
+            deny_npx_policy
+                .allowed_env_vars
+                .get("npm_config_offline")
+                .map(String::as_str),
+            Some("true")
         );
 
         std::fs::remove_dir_all(&fake_home).unwrap();
