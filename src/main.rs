@@ -3,6 +3,7 @@ mod error;
 mod logging;
 mod policy;
 mod proxy;
+mod sandbox;
 mod supervisor;
 
 use std::os::unix::process::ExitStatusExt;

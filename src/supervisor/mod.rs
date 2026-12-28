@@ -15,6 +15,7 @@ use tokio::signal::unix::{SignalKind, signal};
 
 use crate::error::{McprunError, Result};
 use crate::policy::SandboxPolicy;
+use crate::sandbox::PreparedSandbox;
 
 const MAX_FD_SCAN_LIMIT: i32 = 65_536;
 const DEFAULT_NOFILE_CAP: rlim_t = 4096;
@@ -97,6 +98,7 @@ impl SupervisedChild {
 
         match tokio::time::timeout(GRACEFUL_SHUTDOWN_TIMEOUT, self.child.wait()).await {
             Ok(Ok(status)) => {
+                send_group_signal(self.pgid, Signal::SIGKILL);
                 self.exit_status = Some(status);
                 Ok(status)
             }
@@ -184,6 +186,7 @@ pub fn build_command(policy: &SandboxPolicy) -> Result<Command> {
     let resolved = resolve_command(&policy.command, &policy.allowed_env_vars)?;
     let max_fd = query_max_fd();
     let limits = compute_resource_limits(policy);
+    let sandbox = PreparedSandbox::prepare(policy)?;
 
     let mut cmd = Command::new(resolved);
     cmd.args(&policy.args)
@@ -194,7 +197,7 @@ pub fn build_command(policy: &SandboxPolicy) -> Result<Command> {
         .stderr(Stdio::piped());
 
     unsafe {
-        cmd.pre_exec(move || pre_exec_setup(max_fd, limits));
+        cmd.pre_exec(move || pre_exec_setup(max_fd, limits, &sandbox));
     }
 
     Ok(cmd)
@@ -259,7 +262,7 @@ fn compute_resource_limits(policy: &SandboxPolicy) -> ResourceLimits {
     }
 }
 
-fn pre_exec_setup(max_fd: i32, limits: ResourceLimits) -> io::Result<()> {
+fn pre_exec_setup(max_fd: i32, limits: ResourceLimits, sandbox: &PreparedSandbox) -> io::Result<()> {
     setpgid(Pid::from_raw(0), Pid::from_raw(0))
         .map_err(|err| io::Error::from_raw_os_error(err as i32))?;
 
@@ -273,6 +276,7 @@ fn pre_exec_setup(max_fd: i32, limits: ResourceLimits) -> io::Result<()> {
 
     apply_resource_limits(limits)?;
     close_fds_above_stdio(max_fd);
+    unsafe { sandbox.apply_pre_exec() }?;
 
     Ok(())
 }
@@ -437,7 +441,7 @@ mod tests {
         assert_eq!(rc, 0);
 
         let script = format!("exec <&{raw_fd} 2>/dev/null && echo OPEN || echo CLOSED");
-        let policy = policy_for("sh", vec!["-c", &script], vec![]);
+        let policy = policy_for("bash", vec!["-c", &script], vec![]);
         let mut cmd = build_command(&policy).unwrap();
         let output = cmd.output().await.unwrap();
 
@@ -480,7 +484,7 @@ mod tests {
 
     #[tokio::test]
     async fn pre_exec_enforces_rlimit_nproc_when_configured() {
-        let mut policy = policy_for("sh", vec!["-c", "ulimit -u"], vec![]);
+        let mut policy = policy_for("bash", vec!["-c", "ulimit -u"], vec![]);
         policy.max_processes = Some(64);
 
         let mut cmd = build_command(&policy).unwrap();
@@ -506,6 +510,12 @@ mod tests {
 
         let start = Instant::now();
         let _ = supervised.terminate().await.unwrap();
+        while start.elapsed() < Duration::from_millis(50) {
+            if nix::sys::signal::kill(grandchild_pid, None) == Err(Errno::ESRCH) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         let elapsed = start.elapsed();
 
         assert!(elapsed < Duration::from_millis(50));
