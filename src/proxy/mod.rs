@@ -1,3 +1,4 @@
+pub mod acl;
 pub mod framing;
 pub mod scrubber;
 
@@ -12,6 +13,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use crate::error::{McprunError, Result};
 use crate::policy::SandboxPolicy;
 use crate::supervisor::{self, SupervisedChild};
+use acl::{AclDecision, ToolAcl};
 use scrubber::SecretScrubber;
 
 const STDIN_EOF_GRACE_PERIOD: Duration = Duration::from_millis(25);
@@ -19,6 +21,7 @@ const IO_BUF_CAPACITY: usize = 64 * 1024;
 
 pub async fn run(policy: &SandboxPolicy) -> Result<ExitStatus> {
     let scrubber = Arc::new(SecretScrubber::new(&policy.redacted_env_vars()));
+    let acl = Arc::new(ToolAcl::from_policy(policy));
     let mut child = SupervisedChild::spawn(policy)?;
 
     let child_stdin = child
@@ -42,7 +45,7 @@ pub async fn run(policy: &SandboxPolicy) -> Result<ExitStatus> {
         tokio::io::stderr(),
         Arc::clone(&scrubber),
     ));
-    let mut stdin_task = tokio::spawn(forward_stdin(tokio::io::stdin(), child_stdin));
+    let mut stdin_task = tokio::spawn(forward_stdin(tokio::io::stdin(), child_stdin, acl));
 
     let status = tokio::select! {
         res = child.wait() => {
@@ -67,7 +70,7 @@ pub async fn run(policy: &SandboxPolicy) -> Result<ExitStatus> {
     Ok(status)
 }
 
-pub async fn forward_stdin<R, W>(reader: R, mut writer: W) -> Result<()>
+pub async fn forward_stdin<R, W>(reader: R, mut writer: W, acl: Arc<ToolAcl>) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -84,14 +87,33 @@ where
         }
 
         match framing::validate_frame(&line) {
-            Ok(frame) => {
-                if let Err(err) = write_frame(&mut writer, frame, &mut out_buf).await {
-                    if err.kind() == ErrorKind::BrokenPipe {
-                        break;
+            Ok(frame) => match acl.inspect_frame(frame) {
+                AclDecision::Allow => {
+                    if let Err(err) = write_frame(&mut writer, frame, &mut out_buf).await {
+                        if err.kind() == ErrorKind::BrokenPipe {
+                            break;
+                        }
+                        return Err(err.into());
                     }
-                    return Err(err.into());
                 }
-            }
+                AclDecision::Block {
+                    forward_frame,
+                    blocked,
+                } => {
+                    for call in blocked {
+                        tracing::warn!(tool = %call.tool_name, "blocked tools/call by mcprun policy");
+                    }
+                    if let Some(allowed_batch) = forward_frame
+                        && let Err(err) =
+                            write_frame(&mut writer, &allowed_batch, &mut out_buf).await
+                    {
+                        if err.kind() == ErrorKind::BrokenPipe {
+                            break;
+                        }
+                        return Err(err.into());
+                    }
+                }
+            },
             Err(err) => {
                 tracing::warn!(error = %err, "dropped malformed client stdin frame");
             }
@@ -218,7 +240,11 @@ mod tests {
         let (client_write, client_read) = tokio::io::duplex(4096);
         let (child_write, mut child_read) = tokio::io::duplex(4096);
 
-        let task = tokio::spawn(forward_stdin(client_read, child_write));
+        let task = tokio::spawn(forward_stdin(
+            client_read,
+            child_write,
+            Arc::new(ToolAcl::default()),
+        ));
 
         let mut writer = client_write;
         writer
@@ -240,7 +266,11 @@ mod tests {
         let (client_write, client_read) = tokio::io::duplex(1024);
         let (child_write, mut child_read) = tokio::io::duplex(1024);
 
-        let task = tokio::spawn(forward_stdin(client_read, child_write));
+        let task = tokio::spawn(forward_stdin(
+            client_read,
+            child_write,
+            Arc::new(ToolAcl::default()),
+        ));
         drop(client_write);
 
         task.await.unwrap().unwrap();
