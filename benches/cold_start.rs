@@ -62,10 +62,15 @@ fn main() {
         mcprun.display()
     );
 
-    let direct = measure_invocations("/bin/true", &[]);
+    #[cfg(target_os = "macos")]
+    let true_bin = "/usr/bin/true";
+    #[cfg(not(target_os = "macos"))]
+    let true_bin = "/bin/true";
+
+    let direct = measure_invocations(true_bin, &[]);
     let sandboxed = measure_invocations(
         mcprun.to_str().unwrap(),
-        &["run", "--deny-net", "--", "/bin/true"],
+        &["run", "--deny-net", "--", true_bin],
     );
 
     let direct_mean = mean_duration(&direct);
@@ -94,6 +99,13 @@ fn main() {
     assert!(
         overhead_mean < Duration::from_millis(8),
         "cold-start overhead {:?} exceeded 8 ms",
+        overhead_mean
+    );
+
+    #[cfg(target_os = "macos")]
+    assert!(
+        overhead_mean < Duration::from_millis(20),
+        "cold-start overhead {:?} exceeded 20 ms",
         overhead_mean
     );
 }
