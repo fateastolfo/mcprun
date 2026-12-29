@@ -23,6 +23,12 @@ pub enum ProfileArg {
 
 #[derive(Debug, Args)]
 pub struct RunArgs {
+    #[arg(long = "config", value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    #[arg(long = "server", value_name = "NAME")]
+    pub server: Option<String>,
+
     #[arg(
         long = "env",
         value_name = "KEY=VAL",
@@ -55,8 +61,8 @@ pub struct RunArgs {
     #[arg(short, long)]
     pub verbose: bool,
 
-    #[arg(value_name = "CMD")]
-    pub cmd: String,
+    #[arg(value_name = "CMD", required_unless_present = "server")]
+    pub cmd: Option<String>,
 
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARGS")]
     pub args: Vec<String>,
@@ -112,7 +118,7 @@ mod tests {
                 ("FOO".to_string(), "bar".to_string()),
             ]
         );
-        assert_eq!(args.cmd, "npx");
+        assert_eq!(args.cmd.as_deref(), Some("npx"));
         assert_eq!(
             args.args,
             vec![
@@ -120,6 +126,8 @@ mod tests {
                 "@modelcontextprotocol/server-everything".to_string(),
             ]
         );
+        assert_eq!(args.config, None);
+        assert_eq!(args.server, None);
         assert!(!args.verbose);
         assert_eq!(args.max_memory_mb, None);
         assert_eq!(args.max_processes, None);
@@ -173,7 +181,7 @@ mod tests {
             args.env,
             vec![("OPENAI_API_KEY".to_string(), "sk-test".to_string())]
         );
-        assert_eq!(args.cmd, "uvx");
+        assert_eq!(args.cmd.as_deref(), Some("uvx"));
         assert_eq!(
             args.args,
             vec![
@@ -232,7 +240,7 @@ mod tests {
             args.env,
             vec![("TOKEN".to_string(), "a=b==".to_string())]
         );
-        assert_eq!(args.cmd, "python3");
+        assert_eq!(args.cmd.as_deref(), Some("python3"));
         assert_eq!(args.args, vec!["-m".to_string(), "server".to_string()]);
     }
 
@@ -256,5 +264,29 @@ mod tests {
     fn rejects_missing_command() {
         let err = Cli::try_parse_from(["mcprun", "run", "--env", "FOO=bar"]).unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn parses_config_and_server_flags_without_command() {
+        let cli = Cli::try_parse_from([
+            "mcprun",
+            "run",
+            "--config",
+            "/etc/mcprun.toml",
+            "--server",
+            "filesystem",
+        ])
+        .unwrap();
+        let Commands::Run(args) = cli.command;
+        assert_eq!(args.config, Some(PathBuf::from("/etc/mcprun.toml")));
+        assert_eq!(args.server.as_deref(), Some("filesystem"));
+        assert_eq!(args.cmd, None);
+        assert!(args.args.is_empty());
+
+        let shorthand = Cli::try_parse_from(["mcprun", "run", "github"]).unwrap();
+        let Commands::Run(short_args) = shorthand.command;
+        assert_eq!(short_args.server, None);
+        assert_eq!(short_args.cmd.as_deref(), Some("github"));
+        assert!(short_args.args.is_empty());
     }
 }

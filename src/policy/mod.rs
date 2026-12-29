@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::cli::RunArgs;
+use crate::cli::{ProfileArg, RunArgs};
 use crate::error::{McprunError, Result};
+use config::{ConfigProfile, McprunConfig, ServerConfig};
 
 const BYTES_PER_MIB: u64 = 1024 * 1024;
+const DEFAULT_CONFIG_FILENAME: &str = "mcprun.toml";
 const SENSITIVE_HOME_DIRS: [&str; 3] = [".ssh", ".aws", ".gnupg"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +37,9 @@ pub struct SandboxPolicy {
     pub unsafe_allow_sensitive: bool,
     pub allowed_env_vars: HashMap<String, String>,
     pub internal_env_keys: Vec<String>,
+    pub redact_env_secrets: bool,
+    pub allowed_tools: Option<Vec<String>>,
+    pub denied_tools: Vec<String>,
     pub max_memory_bytes: Option<u64>,
     pub max_processes: Option<u32>,
     pub command: String,
@@ -43,6 +48,9 @@ pub struct SandboxPolicy {
 
 impl SandboxPolicy {
     pub fn redacted_env_vars(&self) -> HashMap<String, String> {
+        if !self.redact_env_secrets {
+            return HashMap::new();
+        }
         self.allowed_env_vars
             .iter()
             .filter(|(k, _)| !self.internal_env_keys.contains(k))
@@ -54,47 +62,177 @@ impl SandboxPolicy {
         let home = std::env::var_os("HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
-        Self::from_run_args_with_home(args, home.as_deref())
+        let cwd = std::env::current_dir().ok();
+        Self::from_run_args_with_context(args, home.as_deref(), cwd.as_deref(), &|key| {
+            std::env::var(key).ok()
+        })
     }
 
     pub fn from_run_args_with_home(args: RunArgs, home: Option<&Path>) -> Result<Self> {
-        if args.cmd.is_empty() {
+        Self::from_run_args_with_context(args, home, None, &|key| std::env::var(key).ok())
+    }
+
+    pub fn from_run_args_with_context<F>(
+        args: RunArgs,
+        home: Option<&Path>,
+        cwd: Option<&Path>,
+        host_env_lookup: &F,
+    ) -> Result<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let loaded_config = discover_config(args.config.as_deref(), args.server.as_deref(), cwd)?;
+
+        let (selected_server, cmd_from_shorthand): (Option<&ServerConfig>, bool) =
+            match (&loaded_config, args.server.as_deref()) {
+                (Some(loaded), Some(server_name)) => {
+                    let srv = loaded.config.servers.get(server_name).ok_or_else(|| {
+                        McprunError::Policy(format!(
+                            "server '{server_name}' not found in '{}'",
+                            loaded.path.display()
+                        ))
+                    })?;
+                    (Some(srv), false)
+                }
+                (None, Some(server_name)) => {
+                    return Err(McprunError::Policy(format!(
+                        "server '{server_name}' requested, but no mcprun.toml was found"
+                    )));
+                }
+                (Some(loaded), None) => {
+                    if let Some(ref candidate) = args.cmd
+                        && args.args.is_empty()
+                        && let Some(srv) = loaded.config.servers.get(candidate)
+                    {
+                        (Some(srv), true)
+                    } else {
+                        (None, false)
+                    }
+                }
+                (None, None) => (None, false),
+            };
+
+        let (command, cmd_args) = match (args.cmd, selected_server, cmd_from_shorthand) {
+            (Some(_), Some(srv), true) => (srv.command.clone(), srv.args.clone()),
+            (Some(cli_cmd), Some(_), false) => {
+                if cli_cmd.is_empty() {
+                    return Err(McprunError::Policy("command cannot be empty".to_string()));
+                }
+                let final_args = if args.args.is_empty() {
+                    selected_server.map(|s| s.args.clone()).unwrap_or_default()
+                } else {
+                    args.args
+                };
+                (cli_cmd, final_args)
+            }
+            (Some(cli_cmd), None, _) => (cli_cmd, args.args),
+            (None, Some(srv), _) => {
+                let final_args = if args.args.is_empty() {
+                    srv.args.clone()
+                } else {
+                    args.args
+                };
+                (srv.command.clone(), final_args)
+            }
+            (None, None, _) => {
+                return Err(McprunError::Policy(
+                    "either a command or --server must be specified".to_string(),
+                ));
+            }
+        };
+
+        if command.is_empty() {
             return Err(McprunError::Policy("command cannot be empty".to_string()));
         }
 
-        let max_memory_bytes = match args.max_memory_mb {
+        let defaults = loaded_config.as_ref().map(|c| &c.config.defaults);
+        let effective_max_memory_mb = args
+            .max_memory_mb
+            .or_else(|| defaults.and_then(|d| d.max_memory_mb));
+        let max_memory_bytes = match effective_max_memory_mb {
             Some(mb) => Some(
                 mb.checked_mul(BYTES_PER_MIB)
                     .ok_or_else(|| McprunError::Policy("max_memory_mb overflows u64".to_string()))?,
             ),
             None => None,
         };
+        let max_processes = args
+            .max_processes
+            .or_else(|| defaults.and_then(|d| d.max_processes));
+        let redact_env_secrets = defaults
+            .and_then(|d| d.redact_env_secrets)
+            .unwrap_or(true);
 
         let sensitive = sensitive_bases(home);
+        let config_dir = loaded_config.as_ref().map(|c| c.dir.as_path());
+
+        let raw_read_paths: Vec<PathBuf> = if !args.allow_read.is_empty() {
+            args.allow_read
+        } else if let Some(srv) = selected_server {
+            resolve_config_paths(&srv.allow_read, config_dir)
+        } else {
+            Vec::new()
+        };
+
+        let raw_write_paths: Vec<PathBuf> = if !args.allow_write.is_empty() {
+            args.allow_write
+        } else if let Some(srv) = selected_server {
+            resolve_config_paths(&srv.allow_write, config_dir)
+        } else {
+            Vec::new()
+        };
+
         let mut read_only_paths = canonicalize_and_validate_paths(
-            &args.allow_read,
+            &raw_read_paths,
             args.unsafe_allow_sensitive,
             &sensitive,
         )?;
         let mut read_write_paths = canonicalize_and_validate_paths(
-            &args.allow_write,
+            &raw_write_paths,
             args.unsafe_allow_sensitive,
             &sensitive,
         )?;
 
-        let network_mode = if args.deny_net {
+        let cli_deny_net = args.deny_net.then_some(true);
+        let deny_net = cli_deny_net
+            .or_else(|| selected_server.and_then(|s| s.deny_net))
+            .or_else(|| defaults.and_then(|d| d.deny_net))
+            .unwrap_or(false);
+
+        let network_mode = if deny_net {
             NetworkMode::DenyAll
+        } else if let Some(srv) = selected_server
+            && !srv.allow_hosts.is_empty()
+        {
+            NetworkMode::AllowHosts(srv.allow_hosts.clone())
         } else {
             NetworkMode::AllowAll
         };
 
-        let mut allowed_env_vars = HashMap::with_capacity(args.env.len() + 1);
+        let mut allowed_env_vars = HashMap::with_capacity(
+            args.env.len() + selected_server.map(|s| s.pass_env.len()).unwrap_or(0) + 1,
+        );
+        if let Some(srv) = selected_server {
+            for var_name in &srv.pass_env {
+                if let Some(val) = host_env_lookup(var_name) {
+                    allowed_env_vars.insert(var_name.clone(), val);
+                } else {
+                    tracing::warn!(var = %var_name, "pass_env variable is not set on host");
+                }
+            }
+        }
         for (key, value) in args.env {
             allowed_env_vars.insert(key, value);
         }
 
+        let effective_profile_arg = args.profile.or_else(|| {
+            selected_server
+                .and_then(|s| s.profile)
+                .map(config_profile_to_arg)
+        });
+
         let mut internal_env_keys = Vec::new();
-        let profile = profiles::resolve_profile(args.profile, &args.cmd);
+        let profile = profiles::resolve_profile(effective_profile_arg, &command);
         if let Some(active_profile) = profile {
             for path in profiles::profile_read_only_paths(active_profile, home) {
                 if !read_only_paths.contains(&path) {
@@ -102,7 +240,7 @@ impl SandboxPolicy {
                 }
             }
             let scoped =
-                profiles::prepare_scoped_cache(active_profile, &args.cmd, &args.args, home)?;
+                profiles::prepare_scoped_cache(active_profile, &command, &cmd_args, home)?;
             if !read_write_paths.contains(&scoped.dir) {
                 read_write_paths.push(scoped.dir.clone());
             }
@@ -136,7 +274,7 @@ impl SandboxPolicy {
                 internal_env_keys.push("TMPDIR".to_string());
             }
             if !allowed_env_vars.contains_key("PATH")
-                && let Some(safe_path) = build_profile_path(&args.cmd)
+                && let Some(safe_path) = build_profile_path(&command)
             {
                 allowed_env_vars.insert("PATH".to_string(), safe_path);
                 internal_env_keys.push("PATH".to_string());
@@ -153,6 +291,11 @@ impl SandboxPolicy {
             }
         }
 
+        let allowed_tools = selected_server.and_then(|s| s.allowed_tools.clone());
+        let denied_tools = selected_server
+            .map(|s| s.denied_tools.clone())
+            .unwrap_or_default();
+
         Ok(Self {
             read_only_paths,
             read_write_paths,
@@ -161,11 +304,92 @@ impl SandboxPolicy {
             unsafe_allow_sensitive: args.unsafe_allow_sensitive,
             allowed_env_vars,
             internal_env_keys,
+            redact_env_secrets,
+            allowed_tools,
+            denied_tools,
             max_memory_bytes,
-            max_processes: args.max_processes,
-            command: args.cmd,
-            args: args.args,
+            max_processes,
+            command,
+            args: cmd_args,
         })
+    }
+}
+
+struct LoadedConfig {
+    config: McprunConfig,
+    path: PathBuf,
+    dir: PathBuf,
+}
+
+fn discover_config(
+    explicit_path: Option<&Path>,
+    server: Option<&str>,
+    cwd: Option<&Path>,
+) -> Result<Option<LoadedConfig>> {
+    let candidate = if let Some(path) = explicit_path {
+        if path.is_relative()
+            && let Some(base) = cwd
+        {
+            base.join(path)
+        } else {
+            path.to_path_buf()
+        }
+    } else {
+        let default_path = match cwd {
+            Some(base) => base.join(DEFAULT_CONFIG_FILENAME),
+            None => PathBuf::from(DEFAULT_CONFIG_FILENAME),
+        };
+        if !default_path.exists() {
+            if server.is_some() {
+                return Err(McprunError::Policy(format!(
+                    "default config '{}' not found for --server",
+                    default_path.display()
+                )));
+            }
+            return Ok(None);
+        }
+        default_path
+    };
+
+    let canonical_path = std::fs::canonicalize(&candidate).map_err(|err| {
+        McprunError::Policy(format!(
+            "failed to locate config file '{}': {err}",
+            candidate.display()
+        ))
+    })?;
+    let dir = canonical_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let config = McprunConfig::from_file(&canonical_path)?;
+
+    Ok(Some(LoadedConfig {
+        config,
+        path: canonical_path,
+        dir,
+    }))
+}
+
+fn resolve_config_paths(paths: &[PathBuf], config_dir: Option<&Path>) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .map(|p| {
+            if p.is_relative()
+                && let Some(dir) = config_dir
+            {
+                dir.join(p)
+            } else {
+                p.clone()
+            }
+        })
+        .collect()
+}
+
+fn config_profile_to_arg(profile: ConfigProfile) -> ProfileArg {
+    match profile {
+        ConfigProfile::Uvx => ProfileArg::Uvx,
+        ConfigProfile::Npx => ProfileArg::Npx,
+        ConfigProfile::None => ProfileArg::None,
     }
 }
 
@@ -312,6 +536,8 @@ mod tests {
 
     fn base_run_args(cmd: &str) -> RunArgs {
         RunArgs {
+            config: None,
+            server: None,
             env: Vec::new(),
             allow_read: Vec::new(),
             allow_write: Vec::new(),
@@ -321,7 +547,7 @@ mod tests {
             max_memory_mb: None,
             max_processes: None,
             verbose: false,
-            cmd: cmd.to_string(),
+            cmd: Some(cmd.to_string()),
             args: Vec::new(),
         }
     }
@@ -611,5 +837,180 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&fake_home).unwrap();
+    }
+
+    #[test]
+    fn resolves_config_paths_relative_to_config_dir_and_applies_precedence() {
+        let root = make_temp_dir("config_precedence");
+        let proj_dir = root.join("project");
+        let ws_dir = proj_dir.join("workspace");
+        let extra_dir = root.join("extra_ro");
+        let fake_home = root.join("home");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&extra_dir).unwrap();
+        std::fs::create_dir_all(&fake_home).unwrap();
+
+        let config_path = proj_dir.join("mcprun.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+version = "1"
+[defaults]
+deny_net = true
+max_memory_mb = 512
+max_processes = 32
+redact_env_secrets = true
+
+[servers.filesystem]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "./workspace"]
+profile = "npx"
+allow_read = ["./workspace"]
+allow_write = ["./workspace"]
+
+[servers.github]
+command = "uvx"
+args = ["mcp-server-github"]
+profile = "uvx"
+deny_net = false
+allow_hosts = ["github.com"]
+pass_env = ["GITHUB_PERSONAL_ACCESS_TOKEN", "MISSING_VAR"]
+allowed_tools = ["get_issue"]
+denied_tools = ["delete_repository"]
+"#,
+        )
+        .unwrap();
+
+        let host_env = HashMap::from([(
+            "GITHUB_PERSONAL_ACCESS_TOKEN".to_string(),
+            "ghp_secret_value".to_string(),
+        )]);
+
+        let fs_args = RunArgs {
+            config: Some(config_path.clone()),
+            server: Some("filesystem".to_string()),
+            ..base_run_args("")
+        };
+        let mut fs_args_clean = fs_args;
+        fs_args_clean.cmd = None;
+        let fs_policy = SandboxPolicy::from_run_args_with_context(
+            fs_args_clean,
+            Some(&fake_home),
+            None,
+            &|k| host_env.get(k).cloned(),
+        )
+        .unwrap();
+        let canon_ws = std::fs::canonicalize(&ws_dir).unwrap();
+        assert_eq!(fs_policy.command, "npx");
+        assert_eq!(fs_policy.network_mode, NetworkMode::DenyAll);
+        assert_eq!(fs_policy.max_memory_bytes, Some(512 * 1024 * 1024));
+        assert_eq!(fs_policy.max_processes, Some(32));
+        assert!(fs_policy.read_only_paths.contains(&canon_ws));
+        assert!(fs_policy.read_write_paths.contains(&canon_ws));
+
+        let gh_args = RunArgs {
+            config: None,
+            server: Some("github".to_string()),
+            cmd: None,
+            ..base_run_args("")
+        };
+        let gh_policy = SandboxPolicy::from_run_args_with_context(
+            gh_args,
+            Some(&fake_home),
+            Some(&proj_dir),
+            &|k| host_env.get(k).cloned(),
+        )
+        .unwrap();
+        assert_eq!(gh_policy.command, "uvx");
+        assert_eq!(
+            gh_policy.network_mode,
+            NetworkMode::AllowHosts(vec!["github.com".to_string()])
+        );
+        assert_eq!(
+            gh_policy
+                .redacted_env_vars()
+                .get("GITHUB_PERSONAL_ACCESS_TOKEN")
+                .map(String::as_str),
+            Some("ghp_secret_value")
+        );
+        assert!(!gh_policy.allowed_env_vars.contains_key("MISSING_VAR"));
+        assert_eq!(
+            gh_policy.allowed_tools,
+            Some(vec!["get_issue".to_string()])
+        );
+        assert_eq!(
+            gh_policy.denied_tools,
+            vec!["delete_repository".to_string()]
+        );
+
+        let mut override_args = base_run_args("github");
+        override_args.deny_net = true;
+        override_args.max_memory_mb = Some(128);
+        override_args.max_processes = Some(8);
+        override_args.allow_read = vec![extra_dir.clone()];
+        override_args.env = vec![(
+            "GITHUB_PERSONAL_ACCESS_TOKEN".to_string(),
+            "cli_override_token".to_string(),
+        )];
+        let override_policy = SandboxPolicy::from_run_args_with_context(
+            override_args,
+            Some(&fake_home),
+            Some(&proj_dir),
+            &|k| host_env.get(k).cloned(),
+        )
+        .unwrap();
+        assert_eq!(override_policy.command, "uvx");
+        assert_eq!(override_policy.network_mode, NetworkMode::DenyAll);
+        assert_eq!(override_policy.max_memory_bytes, Some(128 * 1024 * 1024));
+        assert_eq!(override_policy.max_processes, Some(8));
+        assert!(
+            override_policy
+                .read_only_paths
+                .contains(&std::fs::canonicalize(&extra_dir).unwrap())
+        );
+        assert_eq!(
+            override_policy
+                .redacted_env_vars()
+                .get("GITHUB_PERSONAL_ACCESS_TOKEN")
+                .map(String::as_str),
+            Some("cli_override_token")
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn respects_redact_env_secrets_false_in_config_defaults() {
+        let root = make_temp_dir("redact_false");
+        let config_path = root.join("mcprun.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+version = "1"
+[defaults]
+redact_env_secrets = false
+[servers.demo]
+command = "cat"
+pass_env = ["SECRET_VAL"]
+"#,
+        )
+        .unwrap();
+        let host_env = HashMap::from([("SECRET_VAL".to_string(), "topsecret".to_string())]);
+        let mut args = base_run_args("demo");
+        args.config = Some(config_path);
+        let policy = SandboxPolicy::from_run_args_with_context(
+            args,
+            None,
+            None,
+            &|k| host_env.get(k).cloned(),
+        )
+        .unwrap();
+        assert_eq!(
+            policy.allowed_env_vars.get("SECRET_VAL").map(String::as_str),
+            Some("topsecret")
+        );
+        assert!(policy.redacted_env_vars().is_empty());
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
