@@ -9,15 +9,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
 
 use crate::error::{McprunError, Result};
 use crate::policy::SandboxPolicy;
 use crate::supervisor::{self, SupervisedChild};
-use acl::{AclDecision, ToolAcl};
+use acl::{AclDecision, ToolAcl, build_policy_denied_response};
 use scrubber::SecretScrubber;
 
 const STDIN_EOF_GRACE_PERIOD: Duration = Duration::from_millis(25);
 const IO_BUF_CAPACITY: usize = 64 * 1024;
+const ACL_CHANNEL_CAPACITY: usize = 64;
 
 pub async fn run(policy: &SandboxPolicy) -> Result<ExitStatus> {
     let scrubber = Arc::new(SecretScrubber::new(&policy.redacted_env_vars()));
@@ -34,18 +36,26 @@ pub async fn run(policy: &SandboxPolicy) -> Result<ExitStatus> {
         .take_stderr()
         .ok_or_else(|| McprunError::Supervisor("child stderr unavailable".to_string()))?;
 
+    let (acl_tx, acl_rx) = mpsc::channel(ACL_CHANNEL_CAPACITY);
+
     let mut stdout_task = tokio::spawn(forward_stdout(
         child_stdout,
         tokio::io::stdout(),
         tokio::io::stderr(),
         Arc::clone(&scrubber),
+        acl_rx,
     ));
     let mut stderr_task = tokio::spawn(forward_stderr(
         child_stderr,
         tokio::io::stderr(),
         Arc::clone(&scrubber),
     ));
-    let mut stdin_task = tokio::spawn(forward_stdin(tokio::io::stdin(), child_stdin, acl));
+    let mut stdin_task = tokio::spawn(forward_stdin(
+        tokio::io::stdin(),
+        child_stdin,
+        acl,
+        acl_tx,
+    ));
 
     let status = tokio::select! {
         res = child.wait() => {
@@ -70,7 +80,12 @@ pub async fn run(policy: &SandboxPolicy) -> Result<ExitStatus> {
     Ok(status)
 }
 
-pub async fn forward_stdin<R, W>(reader: R, mut writer: W, acl: Arc<ToolAcl>) -> Result<()>
+pub async fn forward_stdin<R, W>(
+    reader: R,
+    mut writer: W,
+    acl: Arc<ToolAcl>,
+    acl_tx: mpsc::Sender<String>,
+) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -102,6 +117,10 @@ where
                 } => {
                     for call in blocked {
                         tracing::warn!(tool = %call.tool_name, "blocked tools/call by mcprun policy");
+                        if let Some(ref req_id) = call.id {
+                            let response = build_policy_denied_response(req_id, &call.tool_name);
+                            let _ = acl_tx.send(response).await;
+                        }
                     }
                     if let Some(allowed_batch) = forward_frame
                         && let Err(err) =
@@ -130,6 +149,7 @@ pub async fn forward_stdout<R, W, E>(
     mut stdout_writer: W,
     mut stderr_writer: E,
     scrubber: Arc<SecretScrubber>,
+    mut acl_rx: mpsc::Receiver<String>,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin,
@@ -140,41 +160,71 @@ where
     let mut line = String::with_capacity(4096);
     let mut out_buf = Vec::with_capacity(4096);
     let mut err_buf = Vec::with_capacity(1024);
+    let mut acl_open = true;
 
     loop {
-        line.clear();
-        let bytes_read = reader.read_line(&mut line).await?;
-        if bytes_read == 0 {
-            break;
-        }
-
-        match framing::validate_frame(&line) {
-            Ok(frame) => {
-                let scrubbed = scrubber.scrub(frame);
-                if matches!(scrubbed, Cow::Owned(_))
-                    && let Err(err) = framing::validate_frame(&scrubbed)
-                {
-                    tracing::warn!(error = %err, "quarantined invalid post-redaction stdout frame");
-                    let _ = write_frame(&mut stderr_writer, &scrubbed, &mut err_buf).await;
-                    continue;
-                }
-
-                if let Err(err) = write_frame(&mut stdout_writer, &scrubbed, &mut out_buf).await {
-                    if err.kind() == ErrorKind::BrokenPipe {
-                        break;
+        tokio::select! {
+            res = reader.read_line(&mut line) => {
+                let bytes_read = res?;
+                if bytes_read == 0 {
+                    while let Ok(err_frame) = acl_rx.try_recv() {
+                        if let Err(err) = write_frame(&mut stdout_writer, &err_frame, &mut out_buf).await {
+                            if err.kind() == ErrorKind::BrokenPipe {
+                                return Ok(());
+                            }
+                            return Err(err.into());
+                        }
                     }
-                    return Err(err.into());
+                    break;
                 }
+
+                match framing::validate_frame(&line) {
+                    Ok(frame) => {
+                        let scrubbed = scrubber.scrub(frame);
+                        if matches!(scrubbed, Cow::Owned(_))
+                            && let Err(err) = framing::validate_frame(&scrubbed)
+                        {
+                            tracing::warn!(error = %err, "quarantined invalid post-redaction stdout frame");
+                            let _ = write_frame(&mut stderr_writer, &scrubbed, &mut err_buf).await;
+                            line.clear();
+                            continue;
+                        }
+
+                        if let Err(err) = write_frame(&mut stdout_writer, &scrubbed, &mut out_buf).await {
+                            if err.kind() == ErrorKind::BrokenPipe {
+                                line.clear();
+                                break;
+                            }
+                            return Err(err.into());
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "quarantined non-json child stdout line to stderr");
+                        let trimmed = line.trim_end_matches(['\r', '\n']);
+                        let scrubbed = scrubber.scrub(trimmed);
+                        if let Err(write_err) =
+                            write_frame(&mut stderr_writer, &scrubbed, &mut err_buf).await
+                            && write_err.kind() != ErrorKind::BrokenPipe
+                        {
+                            return Err(write_err.into());
+                        }
+                    }
+                }
+                line.clear();
             }
-            Err(err) => {
-                tracing::warn!(error = %err, "quarantined non-json child stdout line to stderr");
-                let trimmed = line.trim_end_matches(['\r', '\n']);
-                let scrubbed = scrubber.scrub(trimmed);
-                if let Err(write_err) =
-                    write_frame(&mut stderr_writer, &scrubbed, &mut err_buf).await
-                    && write_err.kind() != ErrorKind::BrokenPipe
-                {
-                    return Err(write_err.into());
+            maybe_acl = acl_rx.recv(), if acl_open => {
+                match maybe_acl {
+                    Some(err_frame) => {
+                        if let Err(err) = write_frame(&mut stdout_writer, &err_frame, &mut out_buf).await {
+                            if err.kind() == ErrorKind::BrokenPipe {
+                                break;
+                            }
+                            return Err(err.into());
+                        }
+                    }
+                    None => {
+                        acl_open = false;
+                    }
                 }
             }
         }
@@ -240,10 +290,12 @@ mod tests {
         let (client_write, client_read) = tokio::io::duplex(4096);
         let (child_write, mut child_read) = tokio::io::duplex(4096);
 
+        let (acl_tx, _acl_rx) = mpsc::channel(8);
         let task = tokio::spawn(forward_stdin(
             client_read,
             child_write,
             Arc::new(ToolAcl::default()),
+            acl_tx,
         ));
 
         let mut writer = client_write;
@@ -266,10 +318,12 @@ mod tests {
         let (client_write, client_read) = tokio::io::duplex(1024);
         let (child_write, mut child_read) = tokio::io::duplex(1024);
 
+        let (acl_tx, _acl_rx) = mpsc::channel(8);
         let task = tokio::spawn(forward_stdin(
             client_read,
             child_write,
             Arc::new(ToolAcl::default()),
+            acl_tx,
         ));
         drop(client_write);
 
@@ -290,11 +344,13 @@ mod tests {
         let (stdout_write, mut stdout_read) = tokio::io::duplex(4096);
         let (stderr_write, mut stderr_read) = tokio::io::duplex(4096);
 
+        let (_acl_tx, acl_rx) = mpsc::channel(8);
         let task = tokio::spawn(forward_stdout(
             child_read,
             stdout_write,
             stderr_write,
             scrubber,
+            acl_rx,
         ));
 
         let mut writer = child_write;

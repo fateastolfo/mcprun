@@ -4,6 +4,18 @@ use serde_json::Value;
 
 use crate::policy::SandboxPolicy;
 
+pub const POLICY_DENIED_ERROR_CODE: i64 = -32001;
+
+pub fn build_policy_denied_response(id: &Value, tool_name: &str) -> String {
+    let id_json = serde_json::to_string(id).unwrap_or_else(|_| "null".to_string());
+    let message = format!("Tool '{tool_name}' is blocked by mcprun policy");
+    let message_json = serde_json::to_string(&message)
+        .unwrap_or_else(|_| "\"Tool is blocked by mcprun policy\"".to_string());
+    format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{id_json},\"error\":{{\"code\":{POLICY_DENIED_ERROR_CODE},\"message\":{message_json}}}}}"
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockedToolCall {
     pub id: Option<Value>,
@@ -195,6 +207,23 @@ mod tests {
         assert!(acl.is_tool_allowed("read_file"));
         assert!(!acl.is_tool_allowed("delete_file"));
         assert!(!acl.is_tool_allowed("write_file"));
+    }
+
+    #[test]
+    fn builds_valid_jsonrpc_policy_denied_error_response() {
+        let resp = build_policy_denied_response(&Value::from(42), "delete_repository");
+        assert_eq!(
+            resp,
+            r#"{"jsonrpc":"2.0","id":42,"error":{"code":-32001,"message":"Tool 'delete_repository' is blocked by mcprun policy"}}"#
+        );
+        let parsed: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(parsed["jsonrpc"], "2.0");
+        assert_eq!(parsed["id"], 42);
+        assert_eq!(parsed["error"]["code"], -32001);
+        assert_eq!(
+            parsed["error"]["message"],
+            "Tool 'delete_repository' is blocked by mcprun policy"
+        );
     }
 
     #[test]
