@@ -1,3 +1,4 @@
+pub mod config;
 pub mod profiles;
 
 use std::collections::HashMap;
