@@ -4,6 +4,7 @@ mod linux;
 pub mod macos;
 
 use std::io;
+use std::path::{Path, PathBuf};
 
 use crate::error::Result;
 use crate::policy::SandboxPolicy;
@@ -11,18 +12,29 @@ use crate::policy::SandboxPolicy;
 pub trait SandboxDriver: Sized + Send + Sync {
     fn prepare(policy: &SandboxPolicy) -> Result<Self>;
     unsafe fn apply_pre_exec(&self) -> io::Result<()>;
+
+    fn wrap_command(&self, program: PathBuf, args: &[String]) -> (PathBuf, Vec<String>) {
+        (program, args.to_vec())
+    }
+
+    fn temp_dir(&self) -> Option<&Path> {
+        None
+    }
 }
 
 #[cfg(target_os = "linux")]
 type PlatformSandbox = linux::LinuxSandbox;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+type PlatformSandbox = macos::MacosSandbox;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 type PlatformSandbox = NoopSandbox;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 struct NoopSandbox;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl SandboxDriver for NoopSandbox {
     fn prepare(policy: &SandboxPolicy) -> Result<Self> {
         if !policy.read_only_paths.is_empty()
@@ -48,6 +60,14 @@ impl PreparedSandbox {
 
     pub unsafe fn apply_pre_exec(&self) -> io::Result<()> {
         unsafe { self.0.apply_pre_exec() }
+    }
+
+    pub fn wrap_command(&self, program: PathBuf, args: &[String]) -> (PathBuf, Vec<String>) {
+        self.0.wrap_command(program, args)
+    }
+
+    pub fn temp_dir(&self) -> Option<&Path> {
+        self.0.temp_dir()
     }
 }
 
@@ -75,5 +95,8 @@ mod tests {
 
         let prepared = PreparedSandbox::prepare(&policy).unwrap();
         let _: &(dyn Send + Sync) = &prepared;
+        if let Some(dir) = prepared.temp_dir() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }

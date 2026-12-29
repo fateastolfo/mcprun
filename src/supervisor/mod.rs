@@ -35,11 +35,12 @@ pub struct SupervisedChild {
     stdout: Option<ChildStdout>,
     stderr: Option<ChildStderr>,
     exit_status: Option<ExitStatus>,
+    temp_dir: Option<PathBuf>,
 }
 
 impl SupervisedChild {
     pub fn spawn(policy: &SandboxPolicy) -> Result<Self> {
-        let mut cmd = build_command(policy)?;
+        let (mut cmd, temp_dir) = build_command_with_sandbox(policy)?;
         let mut child = cmd.spawn().map_err(|source| McprunError::Spawn {
             command: policy.command.clone(),
             source,
@@ -61,6 +62,7 @@ impl SupervisedChild {
             stdout,
             stderr,
             exit_status: None,
+            temp_dir,
         })
     }
 
@@ -118,6 +120,9 @@ impl Drop for SupervisedChild {
         if self.exit_status.is_none() {
             send_group_signal(self.pgid, Signal::SIGKILL);
             let _ = self.child.try_wait();
+        }
+        if let Some(ref dir) = self.temp_dir {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }
@@ -183,13 +188,19 @@ pub fn resolve_command(command: &str, allowed_env: &HashMap<String, String>) -> 
 }
 
 pub fn build_command(policy: &SandboxPolicy) -> Result<Command> {
+    build_command_with_sandbox(policy).map(|(cmd, _)| cmd)
+}
+
+fn build_command_with_sandbox(policy: &SandboxPolicy) -> Result<(Command, Option<PathBuf>)> {
     let resolved = resolve_command(&policy.command, &policy.allowed_env_vars)?;
     let max_fd = query_max_fd();
     let limits = compute_resource_limits(policy);
     let sandbox = PreparedSandbox::prepare(policy)?;
+    let temp_dir = sandbox.temp_dir().map(Path::to_path_buf);
+    let (exec_program, exec_args) = sandbox.wrap_command(resolved, &policy.args);
 
-    let mut cmd = Command::new(resolved);
-    cmd.args(&policy.args)
+    let mut cmd = Command::new(exec_program);
+    cmd.args(&exec_args)
         .env_clear()
         .envs(&policy.allowed_env_vars)
         .stdin(Stdio::piped())
@@ -200,7 +211,7 @@ pub fn build_command(policy: &SandboxPolicy) -> Result<Command> {
         cmd.pre_exec(move || pre_exec_setup(max_fd, limits, &sandbox));
     }
 
-    Ok(cmd)
+    Ok((cmd, temp_dir))
 }
 
 fn query_max_fd() -> i32 {

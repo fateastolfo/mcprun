@@ -1,9 +1,14 @@
+use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{McprunError, Result};
 use crate::policy::{NetworkMode, SandboxPolicy};
+use crate::sandbox::SandboxDriver;
+
+const SANDBOX_EXEC_PATH: &str = "/usr/bin/sandbox-exec";
 
 const FORBIDDEN_SBPL_CHARS: [char; 7] = ['"', '(', ')', '\\', '\n', '\r', '\0'];
 
@@ -27,6 +32,56 @@ static TMPDIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct GeneratedProfile {
     pub sbpl: String,
     pub tmpdir: PathBuf,
+}
+
+pub struct MacosSandbox {
+    sbpl: String,
+    tmpdir: PathBuf,
+}
+
+impl SandboxDriver for MacosSandbox {
+    fn prepare(policy: &SandboxPolicy) -> Result<Self> {
+        ensure_sandbox_exec_exists(Path::new(SANDBOX_EXEC_PATH))?;
+        let generated = generate_sbpl_profile(policy)?;
+        Ok(Self {
+            sbpl: generated.sbpl,
+            tmpdir: generated.tmpdir,
+        })
+    }
+
+    unsafe fn apply_pre_exec(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn wrap_command(&self, program: PathBuf, args: &[String]) -> (PathBuf, Vec<String>) {
+        let mut wrapped = Vec::with_capacity(args.len() + 4);
+        wrapped.push("-p".to_string());
+        wrapped.push(self.sbpl.clone());
+        wrapped.push("--".to_string());
+        wrapped.push(program.to_string_lossy().into_owned());
+        wrapped.extend(args.iter().cloned());
+        (PathBuf::from(SANDBOX_EXEC_PATH), wrapped)
+    }
+
+    fn temp_dir(&self) -> Option<&Path> {
+        Some(&self.tmpdir)
+    }
+}
+
+pub fn ensure_sandbox_exec_exists(path: &Path) -> Result<()> {
+    let metadata = std::fs::metadata(path).map_err(|err| {
+        McprunError::Sandbox(format!(
+            "macOS Seatbelt binary '{}' is unavailable: {err}",
+            path.display()
+        ))
+    })?;
+    if !metadata.is_file() || (metadata.permissions().mode() & 0o111 == 0) {
+        return Err(McprunError::Sandbox(format!(
+            "macOS Seatbelt binary '{}' is not executable",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 pub fn validate_sbpl_path(path: &Path) -> Result<String> {
@@ -374,5 +429,29 @@ mod tests {
         assert!(matches!(err, McprunError::Sandbox(_)));
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rejects_missing_sandbox_exec_binary_with_diagnostic() {
+        let err = ensure_sandbox_exec_exists(Path::new("/nonexistent/sandbox-exec")).unwrap_err();
+        assert!(matches!(err, McprunError::Sandbox(ref msg) if msg.contains("unavailable")));
+    }
+
+    #[test]
+    fn wraps_command_with_sandbox_exec_invocation() {
+        let sandbox = MacosSandbox::prepare(&base_policy(NetworkMode::DenyAll)).unwrap();
+        let (program, args) = sandbox.wrap_command(
+            PathBuf::from("/bin/ls"),
+            &["./workspace".to_string()],
+        );
+        assert_eq!(program, PathBuf::from("/usr/bin/sandbox-exec"));
+        assert_eq!(args[0], "-p");
+        assert!(args[1].contains("(version 1)"));
+        assert_eq!(args[2], "--");
+        assert_eq!(args[3], "/bin/ls");
+        assert_eq!(args[4], "./workspace");
+        if let Some(dir) = sandbox.temp_dir() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
