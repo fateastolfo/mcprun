@@ -119,6 +119,21 @@ impl SandboxPolicy {
                 );
                 internal_env_keys.push("HOME".to_string());
             }
+            #[cfg(target_os = "macos")]
+            if !allowed_env_vars.contains_key("TMPDIR") {
+                let profile_tmp = scoped.dir.join("tmp");
+                std::fs::create_dir_all(&profile_tmp).map_err(|err| {
+                    McprunError::Policy(format!(
+                        "failed to create profile TMPDIR '{}': {err}",
+                        profile_tmp.display()
+                    ))
+                })?;
+                allowed_env_vars.insert(
+                    "TMPDIR".to_string(),
+                    profile_tmp.to_string_lossy().into_owned(),
+                );
+                internal_env_keys.push("TMPDIR".to_string());
+            }
             if !allowed_env_vars.contains_key("PATH")
                 && let Some(safe_path) = build_profile_path(&args.cmd)
             {
@@ -177,7 +192,12 @@ fn build_profile_path(command: &str) -> Option<String> {
         }
     }
 
-    for sys_dir in ["/usr/local/bin", "/usr/bin", "/bin"] {
+    #[cfg(target_os = "macos")]
+    let sys_dirs: [&str; 4] = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
+    #[cfg(not(target_os = "macos"))]
+    let sys_dirs: [&str; 3] = ["/usr/local/bin", "/usr/bin", "/bin"];
+
+    for sys_dir in sys_dirs {
         let p = PathBuf::from(sys_dir);
         if p.exists() && !dirs.contains(&p) {
             dirs.push(p);
@@ -537,6 +557,14 @@ mod tests {
         assert!(policy_a.read_write_paths.contains(&PathBuf::from(cache_a)));
         assert!(policy_b.read_write_paths.contains(&PathBuf::from(cache_b)));
         assert!(policy_a.redacted_env_vars().is_empty());
+
+        #[cfg(target_os = "macos")]
+        {
+            let tmpdir_a = PathBuf::from(policy_a.allowed_env_vars.get("TMPDIR").unwrap());
+            assert!(tmpdir_a.starts_with(cache_a));
+            assert!(tmpdir_a.is_dir());
+            assert!(!policy_a.read_only_paths.contains(&std::fs::canonicalize(&fake_home).unwrap()));
+        }
 
         let mut override_args = base_run_args("npx");
         override_args.env = vec![("npm_config_cache".to_string(), "/custom/npm-cache".to_string())];

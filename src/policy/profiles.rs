@@ -7,6 +7,17 @@ use crate::policy::RuntimeProfile;
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
 
+#[cfg(target_os = "macos")]
+const SYSTEM_TRUST_PATHS: [&str; 6] = [
+    "/System/Library/Keychains",
+    "/Library/Keychains",
+    "/private/etc/ssl",
+    "/private/etc/resolv.conf",
+    "/opt/homebrew",
+    "/usr/local",
+];
+
+#[cfg(not(target_os = "macos"))]
 const SYSTEM_TRUST_PATHS: [&str; 3] = ["/etc/ssl/certs", "/etc/ca-certificates", "/etc/resolv.conf"];
 
 const UVX_HOME_PATHS: [&str; 4] = [
@@ -44,7 +55,16 @@ pub fn prepare_scoped_cache(
 
     let server_id = compute_server_id(profile_dir, command, args);
     let base_dir = match home {
-        Some(home_dir) => home_dir.join(".cache").join("mcprun"),
+        Some(home_dir) => {
+            #[cfg(target_os = "macos")]
+            {
+                home_dir.join("Library").join("Caches").join("mcprun")
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                home_dir.join(".cache").join("mcprun")
+            }
+        }
         None => std::env::temp_dir().join("mcprun-cache"),
     };
     let cache_dir = base_dir.join(profile_dir).join(server_id);
@@ -250,6 +270,35 @@ mod tests {
         assert!(cache_b.dir.exists());
         assert!(cache_npm.dir.exists());
         assert_ne!(cache_a.dir, std::fs::canonicalize(&host_cache).unwrap());
+
+        std::fs::remove_dir_all(&fake_home).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn includes_macos_trust_stores_and_library_scoped_cache() {
+        let fake_home = make_temp_dir("macos_profile");
+        let uv_share = fake_home.join(".local/share/uv");
+        let nvm_dir = fake_home.join(".nvm");
+        std::fs::create_dir_all(&uv_share).unwrap();
+        std::fs::create_dir_all(&nvm_dir).unwrap();
+
+        let uvx_paths = profile_read_only_paths(RuntimeProfile::Uvx, Some(&fake_home));
+        assert!(uvx_paths.contains(&std::fs::canonicalize("/System/Library/Keychains").unwrap()));
+        assert!(uvx_paths.contains(&std::fs::canonicalize("/Library/Keychains").unwrap()));
+        assert!(uvx_paths.contains(&std::fs::canonicalize("/private/etc/ssl").unwrap()));
+        assert!(uvx_paths.contains(&std::fs::canonicalize(&uv_share).unwrap()));
+        assert!(!uvx_paths.contains(&std::fs::canonicalize(&fake_home).unwrap()));
+
+        let npx_paths = profile_read_only_paths(RuntimeProfile::Npx, Some(&fake_home));
+        assert!(npx_paths.contains(&std::fs::canonicalize(&nvm_dir).unwrap()));
+        assert!(!npx_paths.contains(&std::fs::canonicalize(&fake_home).unwrap()));
+
+        let cache =
+            prepare_scoped_cache(RuntimeProfile::Uvx, "uvx", &["mcp-server-time".to_string()], Some(&fake_home))
+                .unwrap();
+        let expected_prefix = std::fs::canonicalize(fake_home.join("Library/Caches/mcprun")).unwrap();
+        assert!(cache.dir.starts_with(&expected_prefix));
 
         std::fs::remove_dir_all(&fake_home).unwrap();
     }
