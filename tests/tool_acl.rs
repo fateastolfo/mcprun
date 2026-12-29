@@ -15,7 +15,11 @@ impl TempDirGuard {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
+        #[cfg(target_os = "macos")]
+        let base = PathBuf::from("/private/tmp");
+        #[cfg(not(target_os = "macos"))]
+        let base = PathBuf::from("/var/tmp");
+        let dir = base.join(format!(
             "mcprun_acl_test_{label}_{}_{}",
             std::process::id(),
             nanos
