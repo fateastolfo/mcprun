@@ -100,6 +100,31 @@ fn main() {
 
     let overhead_p99 = proxied_p99.saturating_sub(direct_p99);
 
+    let audit_path = std::env::temp_dir().join(format!(
+        "mcprun_bench_audit_{}.jsonl",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&audit_path);
+    let audited = measure_round_trips(
+        mcprun.to_str().unwrap(),
+        &[
+            "run",
+            "--env",
+            "API_KEY=supersecret123",
+            "--audit-log",
+            audit_path.to_str().unwrap(),
+            "--",
+            "cat",
+        ],
+        &frames,
+    );
+    let _ = std::fs::remove_file(&audit_path);
+
+    let audited_p50 = percentile(&audited, 0.50);
+    let audited_p95 = percentile(&audited, 0.95);
+    let audited_p99 = percentile(&audited, 0.99);
+    let audited_overhead_p99 = audited_p99.saturating_sub(direct_p99);
+
     println!(
         "direct  p50={:?} p95={:?} p99={:?}",
         direct_p50, direct_p95, direct_p99
@@ -109,10 +134,20 @@ fn main() {
         proxied_p50, proxied_p95, proxied_p99
     );
     println!("p99_overhead={:?}", overhead_p99);
+    println!(
+        "audited p50={:?} p95={:?} p99={:?}",
+        audited_p50, audited_p95, audited_p99
+    );
+    println!("audited_p99_overhead={:?}", audited_overhead_p99);
 
     assert!(
         overhead_p99 < Duration::from_micros(250),
         "p99 overhead {:?} exceeded 0.25 ms",
         overhead_p99
+    );
+    assert!(
+        audited_overhead_p99 < Duration::from_micros(250),
+        "audited p99 overhead {:?} exceeded 0.25 ms",
+        audited_overhead_p99
     );
 }
