@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::cli::{ProfileArg, RunArgs};
 use crate::error::{McprunError, Result};
+use crate::lifecycle::store::ArtifactStore;
+use crate::lifecycle::warm::extract_npx_package;
 use config::{ConfigProfile, McprunConfig, ServerConfig};
 
 const BYTES_PER_MIB: u64 = 1024 * 1024;
@@ -112,7 +114,12 @@ impl SandboxPolicy {
                 (None, None) => (None, false),
             };
 
-        let (command, cmd_args) = match (args.cmd, selected_server, cmd_from_shorthand) {
+        let server_name_for_store = args
+            .server
+            .clone()
+            .or_else(|| if cmd_from_shorthand { args.cmd.clone() } else { None });
+
+        let (mut command, mut cmd_args) = match (args.cmd, selected_server, cmd_from_shorthand) {
             (Some(_), Some(srv), true) => (srv.command.clone(), srv.args.clone()),
             (Some(cli_cmd), Some(_), false) => {
                 if cli_cmd.is_empty() {
@@ -193,11 +200,21 @@ impl SandboxPolicy {
             &sensitive,
         )?;
 
+        let two_phase = args.two_phase
+            || selected_server
+                .and_then(|s| s.two_phase)
+                .or_else(|| defaults.and_then(|d| d.two_phase))
+                .unwrap_or(false);
+
         let cli_deny_net = args.deny_net.then_some(true);
+        let explicit_allow_net = selected_server.and_then(|s| s.deny_net) == Some(false)
+            || selected_server
+                .map(|s| !s.allow_hosts.is_empty())
+                .unwrap_or(false);
         let deny_net = cli_deny_net
             .or_else(|| selected_server.and_then(|s| s.deny_net))
             .or_else(|| defaults.and_then(|d| d.deny_net))
-            .unwrap_or(false);
+            .unwrap_or(two_phase && !explicit_allow_net);
 
         let network_mode = if deny_net {
             NetworkMode::DenyAll
@@ -205,6 +222,8 @@ impl SandboxPolicy {
             && !srv.allow_hosts.is_empty()
         {
             NetworkMode::AllowHosts(srv.allow_hosts.clone())
+        } else if two_phase && !explicit_allow_net {
+            NetworkMode::DenyAll
         } else {
             NetworkMode::AllowAll
         };
@@ -233,7 +252,114 @@ impl SandboxPolicy {
 
         let mut internal_env_keys = Vec::new();
         let profile = profiles::resolve_profile(effective_profile_arg, &command);
-        if let Some(active_profile) = profile {
+        if two_phase {
+            let active_profile = profile.ok_or_else(|| {
+                McprunError::Policy(
+                    "two-phase execution requires a uvx or npx runtime profile".to_string(),
+                )
+            })?;
+            for path in profiles::profile_read_only_paths(active_profile, home) {
+                if !read_only_paths.contains(&path) {
+                    read_only_paths.push(path);
+                }
+            }
+            let store = ArtifactStore::for_server(
+                server_name_for_store.as_deref(),
+                active_profile,
+                &command,
+                &cmd_args,
+                home,
+            );
+            store.verify_manifest(&command, &cmd_args, active_profile)?;
+            let store_root = std::fs::canonicalize(store.root_path()).map_err(|err| {
+                McprunError::Policy(format!(
+                    "failed to canonicalize artifact store '{}': {err}",
+                    store.root_path().display()
+                ))
+            })?;
+            if !read_only_paths.contains(&store_root) {
+                read_only_paths.push(store_root.clone());
+            }
+
+            let mut extra_path_dir: Option<PathBuf> = None;
+            match active_profile {
+                RuntimeProfile::Uvx => {
+                    if !cmd_args.iter().any(|a| a == "--offline") {
+                        cmd_args.insert(0, "--offline".to_string());
+                    }
+                    insert_internal_env(
+                        &mut allowed_env_vars,
+                        &mut internal_env_keys,
+                        "UV_CACHE_DIR",
+                        store.uv_cache_dir().to_string_lossy().into_owned(),
+                    );
+                    insert_internal_env(
+                        &mut allowed_env_vars,
+                        &mut internal_env_keys,
+                        "UV_TOOL_DIR",
+                        store.uv_tool_dir().to_string_lossy().into_owned(),
+                    );
+                    insert_internal_env(
+                        &mut allowed_env_vars,
+                        &mut internal_env_keys,
+                        "UV_TOOL_BIN_DIR",
+                        store.uv_tool_dir().join("bin").to_string_lossy().into_owned(),
+                    );
+                    insert_internal_env(
+                        &mut allowed_env_vars,
+                        &mut internal_env_keys,
+                        "UV_OFFLINE",
+                        "1".to_string(),
+                    );
+                }
+                RuntimeProfile::Npx => {
+                    insert_internal_env(
+                        &mut allowed_env_vars,
+                        &mut internal_env_keys,
+                        "npm_config_offline",
+                        "true".to_string(),
+                    );
+                    insert_internal_env(
+                        &mut allowed_env_vars,
+                        &mut internal_env_keys,
+                        "npm_config_cache",
+                        store.npm_cache_dir().to_string_lossy().into_owned(),
+                    );
+                    insert_internal_env(
+                        &mut allowed_env_vars,
+                        &mut internal_env_keys,
+                        "npm_config_prefix",
+                        store.npm_prefix_dir().to_string_lossy().into_owned(),
+                    );
+                    let bin_dir = store_root
+                        .join("npm-prefix")
+                        .join("node_modules")
+                        .join(".bin");
+                    if let Some((resolved_bin, remaining_args)) =
+                        resolve_npx_store_binary(&command, &cmd_args, &bin_dir)
+                    {
+                        command = resolved_bin;
+                        cmd_args = remaining_args;
+                    } else if !cmd_args.iter().any(|a| a == "--offline") {
+                        cmd_args.insert(0, "--offline".to_string());
+                    }
+                    if bin_dir.is_dir() {
+                        extra_path_dir = Some(bin_dir);
+                    }
+                }
+            }
+
+            if !allowed_env_vars.contains_key("PATH")
+                && let Some(safe_path) = build_profile_path(&command)
+            {
+                let final_path = match extra_path_dir {
+                    Some(dir) => format!("{}:{safe_path}", dir.display()),
+                    None => safe_path,
+                };
+                allowed_env_vars.insert("PATH".to_string(), final_path);
+                internal_env_keys.push("PATH".to_string());
+            }
+        } else if let Some(active_profile) = profile {
             for path in profiles::profile_read_only_paths(active_profile, home) {
                 if !read_only_paths.contains(&path) {
                     read_only_paths.push(path);
@@ -434,6 +560,81 @@ pub(crate) fn build_profile_path(command: &str) -> Option<String> {
         .map(|s| s.to_string_lossy().into_owned())
 }
 
+fn insert_internal_env(
+    allowed_env_vars: &mut HashMap<String, String>,
+    internal_env_keys: &mut Vec<String>,
+    key: &str,
+    value: String,
+) {
+    if !allowed_env_vars.contains_key(key) {
+        allowed_env_vars.insert(key.to_string(), value);
+        internal_env_keys.push(key.to_string());
+    }
+}
+
+fn resolve_npx_store_binary(
+    command: &str,
+    args: &[String],
+    bin_dir: &Path,
+) -> Option<(String, Vec<String>)> {
+    if Path::new(command).file_name().and_then(|s| s.to_str()) != Some("npx") || !bin_dir.is_dir()
+    {
+        return None;
+    }
+
+    let pkg = extract_npx_package(args).ok()?;
+    let bin_name = npx_bin_name(&pkg);
+    let candidate = bin_dir.join(&bin_name);
+    let resolved = if candidate.is_file() {
+        candidate
+    } else {
+        let mut entries = std::fs::read_dir(bin_dir)
+            .ok()?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.is_file());
+        let first = entries.next()?;
+        if entries.next().is_some() {
+            return None;
+        }
+        first
+    };
+
+    let mut remaining = Vec::new();
+    let mut skip_pkg_flag_val = false;
+    let mut skipped_pkg = false;
+    for arg in args {
+        if skip_pkg_flag_val {
+            skip_pkg_flag_val = false;
+            continue;
+        }
+        if !skipped_pkg && (arg == "-y" || arg == "--yes" || arg == "-q" || arg == "--quiet") {
+            continue;
+        }
+        if !skipped_pkg && (arg == "-p" || arg == "--package") {
+            skip_pkg_flag_val = true;
+            skipped_pkg = true;
+            continue;
+        }
+        if !skipped_pkg && arg == &pkg {
+            skipped_pkg = true;
+            continue;
+        }
+        remaining.push(arg.clone());
+    }
+
+    Some((resolved.to_string_lossy().into_owned(), remaining))
+}
+
+fn npx_bin_name(pkg: &str) -> String {
+    let without_scope = pkg.rsplit('/').next().unwrap_or(pkg);
+    without_scope
+        .split_once('@')
+        .map(|(name, _)| name)
+        .unwrap_or(without_scope)
+        .to_string()
+}
+
 fn canonicalize_and_validate_paths(
     raw_paths: &[PathBuf],
     unsafe_allow_sensitive: bool,
@@ -542,6 +743,7 @@ mod tests {
             allow_read: Vec::new(),
             allow_write: Vec::new(),
             deny_net: false,
+            two_phase: false,
             profile: None,
             unsafe_allow_sensitive: false,
             max_memory_mb: None,
@@ -1014,5 +1216,137 @@ pass_env = ["SECRET_VAL"]
         assert!(policy.redacted_env_vars().is_empty());
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn phase_b_mounts_warmed_store_read_only_and_enforces_offline() {
+        use crate::lifecycle::store::StoreManifest;
+
+        let fake_home = make_temp_dir("phase_b_uvx");
+        let uvx_args = vec!["mcp-server-git".to_string(), "--repository".to_string(), ".".to_string()];
+        let mut uvx_store = ArtifactStore::for_server(
+            Some("git"),
+            RuntimeProfile::Uvx,
+            "uvx",
+            &uvx_args,
+            Some(&fake_home),
+        );
+        uvx_store.ensure_dirs().unwrap();
+        uvx_store
+            .write_manifest(&StoreManifest::now(
+                "uvx".to_string(),
+                uvx_args.clone(),
+                RuntimeProfile::Uvx,
+            ))
+            .unwrap();
+
+        let mut run_uvx = base_run_args("uvx");
+        run_uvx.server = Some("git".to_string());
+        run_uvx.cmd = Some("uvx".to_string());
+        run_uvx.args = uvx_args.clone();
+        run_uvx.two_phase = true;
+        run_uvx.env = vec![("GITHUB_TOKEN".to_string(), "ghp_secret".to_string())];
+
+        let config_path = fake_home.join("mcprun.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+version = "1"
+[servers.git]
+command = "uvx"
+args = ["mcp-server-git", "--repository", "."]
+profile = "uvx"
+"#,
+        )
+        .unwrap();
+        run_uvx.config = Some(config_path);
+
+        let uvx_policy =
+            SandboxPolicy::from_run_args_with_context(run_uvx, Some(&fake_home), None, &|_| None)
+                .unwrap();
+
+        assert_eq!(uvx_policy.network_mode, NetworkMode::DenyAll);
+        assert!(
+            uvx_policy
+                .read_only_paths
+                .contains(&uvx_store.root_path().to_path_buf())
+        );
+        assert!(
+            !uvx_policy
+                .read_write_paths
+                .contains(&uvx_store.root_path().to_path_buf())
+        );
+        assert_eq!(uvx_policy.args[0], "--offline");
+        assert_eq!(
+            uvx_policy.allowed_env_vars.get("UV_OFFLINE").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            uvx_policy.allowed_env_vars.get("GITHUB_TOKEN").map(String::as_str),
+            Some("ghp_secret")
+        );
+
+        let npx_args = vec![
+            "-y".to_string(),
+            "@modelcontextprotocol/server-filesystem".to_string(),
+            ".".to_string(),
+        ];
+        let mut npx_store = ArtifactStore::for_server(
+            None,
+            RuntimeProfile::Npx,
+            "npx",
+            &npx_args,
+            Some(&fake_home),
+        );
+        npx_store.ensure_dirs().unwrap();
+        let bin_dir = npx_store.npm_prefix_dir().join("node_modules").join(".bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bin_path = bin_dir.join("server-filesystem");
+        std::fs::write(&bin_path, "#!/bin/sh\nexit 0\n").unwrap();
+        npx_store
+            .write_manifest(&StoreManifest::now(
+                "npx".to_string(),
+                npx_args.clone(),
+                RuntimeProfile::Npx,
+            ))
+            .unwrap();
+
+        let mut run_npx = base_run_args("npx");
+        run_npx.args = npx_args;
+        run_npx.two_phase = true;
+        let npx_policy =
+            SandboxPolicy::from_run_args_with_context(run_npx, Some(&fake_home), None, &|_| None)
+                .unwrap();
+
+        assert_eq!(npx_policy.network_mode, NetworkMode::DenyAll);
+        assert_eq!(npx_policy.command, bin_path.to_string_lossy());
+        assert_eq!(npx_policy.args, vec![".".to_string()]);
+        assert_eq!(
+            npx_policy
+                .allowed_env_vars
+                .get("npm_config_offline")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert!(
+            npx_policy
+                .read_only_paths
+                .contains(&npx_store.root_path().to_path_buf())
+        );
+        assert!(
+            !npx_policy
+                .read_write_paths
+                .contains(&npx_store.root_path().to_path_buf())
+        );
+
+        let mut unwarmed = base_run_args("uvx");
+        unwarmed.args = vec!["unwarmed-pkg".to_string()];
+        unwarmed.two_phase = true;
+        assert!(
+            SandboxPolicy::from_run_args_with_context(unwarmed, Some(&fake_home), None, &|_| None)
+                .is_err()
+        );
+
+        std::fs::remove_dir_all(&fake_home).unwrap();
     }
 }

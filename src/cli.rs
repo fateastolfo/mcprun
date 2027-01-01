@@ -47,6 +47,9 @@ pub struct RunArgs {
     #[arg(long = "deny-net")]
     pub deny_net: bool,
 
+    #[arg(long = "two-phase", alias = "offline")]
+    pub two_phase: bool,
+
     #[arg(long = "profile", value_enum, value_name = "PROFILE")]
     pub profile: Option<ProfileArg>,
 
@@ -172,6 +175,7 @@ mod tests {
         assert!(args.allow_read.is_empty());
         assert!(args.allow_write.is_empty());
         assert!(!args.deny_net);
+        assert!(!args.two_phase);
         assert_eq!(args.profile, None);
         assert!(!args.unsafe_allow_sensitive);
     }

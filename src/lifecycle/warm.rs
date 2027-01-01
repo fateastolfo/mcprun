@@ -142,6 +142,7 @@ fn warm_to_run_args(
         allow_read: Vec::new(),
         allow_write: Vec::new(),
         deny_net: false,
+        two_phase: false,
         profile: args.profile,
         unsafe_allow_sensitive: false,
         max_memory_mb: args.max_memory_mb,
