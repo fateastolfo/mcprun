@@ -1,5 +1,6 @@
 mod cli;
 mod error;
+mod lifecycle;
 mod logging;
 mod policy;
 mod proxy;
