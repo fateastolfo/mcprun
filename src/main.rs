@@ -17,30 +17,44 @@ use policy::SandboxPolicy;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    let Commands::Run(args) = cli.command;
-    logging::init(args.verbose);
+    match cli.command {
+        Commands::Run(args) => {
+            logging::init(args.verbose);
 
-    let policy = match SandboxPolicy::try_from(args) {
-        Ok(policy) => policy,
-        Err(err) => {
-            tracing::error!(error = %err, "failed to build execution policy");
-            return ExitCode::FAILURE;
-        }
-    };
+            let policy = match SandboxPolicy::try_from(args) {
+                Ok(policy) => policy,
+                Err(err) => {
+                    tracing::error!(error = %err, "failed to build execution policy");
+                    return ExitCode::FAILURE;
+                }
+            };
 
-    match proxy::run(&policy).await {
-        Ok(status) => {
-            if let Some(code) = status.code() {
-                ExitCode::from(code as u8)
-            } else if let Some(sig) = status.signal() {
-                ExitCode::from((128 + sig) as u8)
-            } else {
-                ExitCode::FAILURE
+            match proxy::run(&policy).await {
+                Ok(status) => {
+                    if let Some(code) = status.code() {
+                        ExitCode::from(code as u8)
+                    } else if let Some(sig) = status.signal() {
+                        ExitCode::from((128 + sig) as u8)
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "execution failed");
+                    ExitCode::FAILURE
+                }
             }
         }
-        Err(err) => {
-            tracing::error!(error = %err, "execution failed");
-            ExitCode::FAILURE
+        Commands::Warm(args) => {
+            logging::init(args.verbose);
+
+            match lifecycle::warm::run_warm(args).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    tracing::error!(error = %err, "warm-up failed");
+                    ExitCode::FAILURE
+                }
+            }
         }
     }
 }

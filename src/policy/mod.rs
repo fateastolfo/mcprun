@@ -315,13 +315,13 @@ impl SandboxPolicy {
     }
 }
 
-struct LoadedConfig {
-    config: McprunConfig,
-    path: PathBuf,
-    dir: PathBuf,
+pub(crate) struct LoadedConfig {
+    pub config: McprunConfig,
+    pub path: PathBuf,
+    pub dir: PathBuf,
 }
 
-fn discover_config(
+pub(crate) fn discover_config(
     explicit_path: Option<&Path>,
     server: Option<&str>,
     cwd: Option<&Path>,
@@ -385,7 +385,7 @@ fn resolve_config_paths(paths: &[PathBuf], config_dir: Option<&Path>) -> Vec<Pat
         .collect()
 }
 
-fn config_profile_to_arg(profile: ConfigProfile) -> ProfileArg {
+pub(crate) fn config_profile_to_arg(profile: ConfigProfile) -> ProfileArg {
     match profile {
         ConfigProfile::Uvx => ProfileArg::Uvx,
         ConfigProfile::Npx => ProfileArg::Npx,
@@ -401,7 +401,7 @@ impl TryFrom<RunArgs> for SandboxPolicy {
     }
 }
 
-fn build_profile_path(command: &str) -> Option<String> {
+pub(crate) fn build_profile_path(command: &str) -> Option<String> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let cmd_path = Path::new(command);
     if cmd_path.is_absolute()
@@ -576,7 +576,9 @@ mod tests {
         .unwrap();
 
         let fake_home = make_temp_dir("cli_convert");
-        let Commands::Run(args) = cli.command;
+        let Commands::Run(args) = cli.command else {
+            panic!("expected Run command");
+        };
         let policy = SandboxPolicy::from_run_args_with_home(args, Some(&fake_home)).unwrap();
 
         assert_eq!(policy.redacted_env_vars().len(), 2);
