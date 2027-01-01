@@ -4,17 +4,20 @@ pub mod scrubber;
 
 use std::borrow::Cow;
 use std::io::ErrorKind;
+use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
+use crate::audit::writer::{AuditLogger, spawn_audit_writer};
+use crate::audit::{AuditEvent, AuditStream, ToolDecision, now_timestamp};
 use crate::error::{McprunError, Result};
-use crate::policy::SandboxPolicy;
+use crate::policy::{NetworkMode, SandboxPolicy};
 use crate::supervisor::{self, SupervisedChild};
-use acl::{AclDecision, ToolAcl, build_policy_denied_response};
+use acl::{AclDecision, ToolAcl, build_policy_denied_response, extract_tool_calls};
 use scrubber::SecretScrubber;
 
 const STDIN_EOF_GRACE_PERIOD: Duration = Duration::from_millis(25);
@@ -22,9 +25,40 @@ const IO_BUF_CAPACITY: usize = 64 * 1024;
 const ACL_CHANNEL_CAPACITY: usize = 64;
 
 pub async fn run(policy: &SandboxPolicy) -> Result<ExitStatus> {
+    run_with_start_time(policy, Instant::now()).await
+}
+
+pub async fn run_with_start_time(
+    policy: &SandboxPolicy,
+    entry_time: Instant,
+) -> Result<ExitStatus> {
     let scrubber = Arc::new(SecretScrubber::new(&policy.redacted_env_vars()));
     let acl = Arc::new(ToolAcl::from_policy(policy));
+    let (audit, audit_handle) = match policy.audit_log {
+        Some(ref path) => {
+            let (logger, handle) = spawn_audit_writer(path, Arc::clone(&scrubber))?;
+            (logger, Some(handle))
+        }
+        None => (AuditLogger::disabled(), None),
+    };
+
+    if audit.is_enabled() {
+        audit.emit(AuditEvent::SessionStart {
+            timestamp: now_timestamp(),
+            server: policy.server_name.clone(),
+            command: policy.command.clone(),
+            sandbox_backend: sandbox_backend_name().to_string(),
+            network_mode: format_network_mode(&policy.network_mode),
+        });
+    }
+
     let mut child = SupervisedChild::spawn(policy)?;
+    if audit.is_enabled() {
+        audit.emit(AuditEvent::SandboxStartup {
+            timestamp: now_timestamp(),
+            cold_start_us: entry_time.elapsed().as_micros() as u64,
+        });
+    }
 
     let child_stdin = child
         .take_stdin()
@@ -44,17 +78,20 @@ pub async fn run(policy: &SandboxPolicy) -> Result<ExitStatus> {
         tokio::io::stderr(),
         Arc::clone(&scrubber),
         acl_rx,
+        audit.clone(),
     ));
     let mut stderr_task = tokio::spawn(forward_stderr(
         child_stderr,
         tokio::io::stderr(),
         Arc::clone(&scrubber),
+        audit.clone(),
     ));
     let mut stdin_task = tokio::spawn(forward_stdin(
         tokio::io::stdin(),
         child_stdin,
         acl,
         acl_tx,
+        audit.clone(),
     ));
 
     let status = tokio::select! {
@@ -74,10 +111,48 @@ pub async fn run(policy: &SandboxPolicy) -> Result<ExitStatus> {
         }
     };
 
+    let _ = (&mut stdin_task).await;
     let _ = (&mut stdout_task).await;
     let _ = (&mut stderr_task).await;
 
+    if audit.is_enabled() {
+        audit.emit(AuditEvent::SessionEnd {
+            timestamp: now_timestamp(),
+            exit_code: status.code(),
+            signal: status.signal(),
+            duration_ms: entry_time.elapsed().as_millis() as u64,
+        });
+    }
+    drop(audit);
+    if let Some(handle) = audit_handle {
+        handle.shutdown().await?;
+    }
+
     Ok(status)
+}
+
+fn sandbox_backend_name() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "linux-landlock-seccomp"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "macos-seatbelt"
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        "noop"
+    }
+}
+
+fn format_network_mode(mode: &NetworkMode) -> String {
+    match mode {
+        NetworkMode::DenyAll => "deny_all".to_string(),
+        NetworkMode::AllowAll => "allow_all".to_string(),
+        NetworkMode::AllowLocalhost => "allow_localhost".to_string(),
+        NetworkMode::AllowHosts(hosts) => format!("allow_hosts({})", hosts.join(",")),
+    }
 }
 
 pub async fn forward_stdin<R, W>(
@@ -85,6 +160,7 @@ pub async fn forward_stdin<R, W>(
     mut writer: W,
     acl: Arc<ToolAcl>,
     acl_tx: mpsc::Sender<String>,
+    audit: AuditLogger,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin,
@@ -101,6 +177,7 @@ where
             break;
         }
 
+        let frame_start = Instant::now();
         match framing::validate_frame(&line) {
             Ok(frame) => match acl.inspect_frame(frame) {
                 AclDecision::Allow => {
@@ -110,31 +187,79 @@ where
                         }
                         return Err(err.into());
                     }
+                    if audit.is_enabled() {
+                        let latency_us = frame_start.elapsed().as_micros() as u64;
+                        for (request_id, tool_name) in extract_tool_calls(frame) {
+                            audit.emit(AuditEvent::ToolCall {
+                                timestamp: now_timestamp(),
+                                request_id,
+                                tool_name,
+                                decision: ToolDecision::Allow,
+                                proxy_latency_us: latency_us,
+                            });
+                        }
+                    }
                 }
                 AclDecision::Block {
                     forward_frame,
                     blocked,
                 } => {
+                    let latency_us = frame_start.elapsed().as_micros() as u64;
                     for call in blocked {
                         tracing::warn!(tool = %call.tool_name, "blocked tools/call by mcprun policy");
+                        if audit.is_enabled() {
+                            let ts = now_timestamp();
+                            audit.emit(AuditEvent::ToolCall {
+                                timestamp: ts.clone(),
+                                request_id: call.id.clone(),
+                                tool_name: call.tool_name.clone(),
+                                decision: ToolDecision::Deny,
+                                proxy_latency_us: latency_us,
+                            });
+                            audit.emit(AuditEvent::PolicyViolation {
+                                timestamp: ts,
+                                kind: "blocked_tool_call".to_string(),
+                                detail: format!("tool '{}' blocked by mcprun policy", call.tool_name),
+                            });
+                        }
                         if let Some(ref req_id) = call.id {
                             let response = build_policy_denied_response(req_id, &call.tool_name);
                             let _ = acl_tx.send(response).await;
                         }
                     }
-                    if let Some(allowed_batch) = forward_frame
-                        && let Err(err) =
+                    if let Some(allowed_batch) = forward_frame {
+                        if let Err(err) =
                             write_frame(&mut writer, &allowed_batch, &mut out_buf).await
-                    {
-                        if err.kind() == ErrorKind::BrokenPipe {
-                            break;
+                        {
+                            if err.kind() == ErrorKind::BrokenPipe {
+                                break;
+                            }
+                            return Err(err.into());
                         }
-                        return Err(err.into());
+                        if audit.is_enabled() {
+                            let batch_latency_us = frame_start.elapsed().as_micros() as u64;
+                            for (request_id, tool_name) in extract_tool_calls(&allowed_batch) {
+                                audit.emit(AuditEvent::ToolCall {
+                                    timestamp: now_timestamp(),
+                                    request_id,
+                                    tool_name,
+                                    decision: ToolDecision::Allow,
+                                    proxy_latency_us: batch_latency_us,
+                                });
+                            }
+                        }
                     }
                 }
             },
             Err(err) => {
                 tracing::warn!(error = %err, "dropped malformed client stdin frame");
+                if audit.is_enabled() {
+                    audit.emit(AuditEvent::PolicyViolation {
+                        timestamp: now_timestamp(),
+                        kind: "malformed_stdin_frame".to_string(),
+                        detail: err.to_string(),
+                    });
+                }
             }
         }
     }
@@ -150,6 +275,7 @@ pub async fn forward_stdout<R, W, E>(
     mut stderr_writer: E,
     scrubber: Arc<SecretScrubber>,
     mut acl_rx: mpsc::Receiver<String>,
+    audit: AuditLogger,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin,
@@ -180,11 +306,30 @@ where
 
                 match framing::validate_frame(&line) {
                     Ok(frame) => {
-                        let scrubbed = scrubber.scrub(frame);
+                        let (scrubbed, redactions) = if audit.is_enabled() {
+                            scrubber.scrub_with_counts(frame)
+                        } else {
+                            (scrubber.scrub(frame), Vec::new())
+                        };
+                        for (env_key, count) in redactions {
+                            audit.emit(AuditEvent::SecretRedacted {
+                                timestamp: now_timestamp(),
+                                stream: AuditStream::Stdout,
+                                env_key,
+                                count,
+                            });
+                        }
                         if matches!(scrubbed, Cow::Owned(_))
                             && let Err(err) = framing::validate_frame(&scrubbed)
                         {
                             tracing::warn!(error = %err, "quarantined invalid post-redaction stdout frame");
+                            if audit.is_enabled() {
+                                audit.emit(AuditEvent::PolicyViolation {
+                                    timestamp: now_timestamp(),
+                                    kind: "quarantined_stdout".to_string(),
+                                    detail: format!("invalid post-redaction stdout frame: {err}"),
+                                });
+                            }
                             let _ = write_frame(&mut stderr_writer, &scrubbed, &mut err_buf).await;
                             line.clear();
                             continue;
@@ -201,7 +346,27 @@ where
                     Err(err) => {
                         tracing::warn!(error = %err, "quarantined non-json child stdout line to stderr");
                         let trimmed = line.trim_end_matches(['\r', '\n']);
-                        let scrubbed = scrubber.scrub(trimmed);
+                        let (scrubbed, redactions) = if audit.is_enabled() {
+                            scrubber.scrub_with_counts(trimmed)
+                        } else {
+                            (scrubber.scrub(trimmed), Vec::new())
+                        };
+                        if audit.is_enabled() {
+                            let ts = now_timestamp();
+                            for (env_key, count) in redactions {
+                                audit.emit(AuditEvent::SecretRedacted {
+                                    timestamp: ts.clone(),
+                                    stream: AuditStream::Stdout,
+                                    env_key,
+                                    count,
+                                });
+                            }
+                            audit.emit(AuditEvent::PolicyViolation {
+                                timestamp: ts,
+                                kind: "quarantined_stdout".to_string(),
+                                detail: format!("non-json stdout line quarantined: {trimmed}"),
+                            });
+                        }
                         if let Err(write_err) =
                             write_frame(&mut stderr_writer, &scrubbed, &mut err_buf).await
                             && write_err.kind() != ErrorKind::BrokenPipe
@@ -237,6 +402,7 @@ pub async fn forward_stderr<R, E>(
     reader: R,
     mut stderr_writer: E,
     scrubber: Arc<SecretScrubber>,
+    audit: AuditLogger,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin,
@@ -254,7 +420,19 @@ where
         }
 
         let trimmed = line.trim_end_matches(['\r', '\n']);
-        let scrubbed = scrubber.scrub(trimmed);
+        let (scrubbed, redactions) = if audit.is_enabled() {
+            scrubber.scrub_with_counts(trimmed)
+        } else {
+            (scrubber.scrub(trimmed), Vec::new())
+        };
+        for (env_key, count) in redactions {
+            audit.emit(AuditEvent::SecretRedacted {
+                timestamp: now_timestamp(),
+                stream: AuditStream::Stderr,
+                env_key,
+                count,
+            });
+        }
         if let Err(err) = write_frame(&mut stderr_writer, &scrubbed, &mut err_buf).await {
             if err.kind() == ErrorKind::BrokenPipe {
                 break;
@@ -296,6 +474,7 @@ mod tests {
             child_write,
             Arc::new(ToolAcl::default()),
             acl_tx,
+            AuditLogger::disabled(),
         ));
 
         let mut writer = client_write;
@@ -324,6 +503,7 @@ mod tests {
             child_write,
             Arc::new(ToolAcl::default()),
             acl_tx,
+            AuditLogger::disabled(),
         ));
         drop(client_write);
 
@@ -351,6 +531,7 @@ mod tests {
             stderr_write,
             scrubber,
             acl_rx,
+            AuditLogger::disabled(),
         ));
 
         let mut writer = child_write;
@@ -387,7 +568,12 @@ mod tests {
         let (child_write, child_read) = tokio::io::duplex(4096);
         let (stderr_write, mut stderr_read) = tokio::io::duplex(4096);
 
-        let task = tokio::spawn(forward_stderr(child_read, stderr_write, scrubber));
+        let task = tokio::spawn(forward_stderr(
+            child_read,
+            stderr_write,
+            scrubber,
+            AuditLogger::disabled(),
+        ));
 
         let mut writer = child_write;
         writer
@@ -402,5 +588,132 @@ mod tests {
         let mut err = String::new();
         stderr_read.read_to_string(&mut err).await.unwrap();
         assert_eq!(err, "connecting with [REDACTED:DB_PASS]\nready\n");
+    }
+
+    #[tokio::test]
+    async fn proxy_telemetry_records_tool_calls_violations_and_redactions() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let temp = std::env::temp_dir().join(format!(
+            "mcprun-proxy-audit-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp).unwrap();
+        let audit_path = temp.join("audit.jsonl");
+
+        let secrets = HashMap::from([("API_KEY".to_string(), "sk-secret-value-42".to_string())]);
+        let scrubber = Arc::new(SecretScrubber::new(&secrets));
+        let (audit, handle) = spawn_audit_writer(&audit_path, Arc::clone(&scrubber)).unwrap();
+
+        let acl = Arc::new(ToolAcl::new(
+            Some(vec!["read_file".to_string()]),
+            vec!["delete_file".to_string()],
+        ));
+
+        let (client_write, client_read) = tokio::io::duplex(4096);
+        let (child_in_write, mut child_in_read) = tokio::io::duplex(4096);
+        let (acl_tx, acl_rx) = mpsc::channel(8);
+
+        let stdin_task = tokio::spawn(forward_stdin(
+            client_read,
+            child_in_write,
+            acl,
+            acl_tx,
+            audit.clone(),
+        ));
+
+        let mut cw = client_write;
+        cw.write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"read_file\"}}\n\
+              {\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"delete_file\"}}\n",
+        )
+        .await
+        .unwrap();
+        cw.shutdown().await.unwrap();
+        drop(cw);
+        stdin_task.await.unwrap().unwrap();
+
+        let mut forwarded = String::new();
+        child_in_read.read_to_string(&mut forwarded).await.unwrap();
+        assert!(forwarded.contains("read_file"));
+        assert!(!forwarded.contains("delete_file"));
+
+        let (child_out_write, child_out_read) = tokio::io::duplex(4096);
+        let (stdout_write, mut stdout_read) = tokio::io::duplex(4096);
+        let (stderr_write, mut stderr_read) = tokio::io::duplex(4096);
+        let stdout_task = tokio::spawn(forward_stdout(
+            child_out_read,
+            stdout_write,
+            stderr_write,
+            Arc::clone(&scrubber),
+            acl_rx,
+            audit.clone(),
+        ));
+
+        let mut cow = child_out_write;
+        cow.write_all(
+            b"banner with sk-secret-value-42\n{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"token\":\"sk-secret-value-42\"}}\n",
+        )
+        .await
+        .unwrap();
+        cow.shutdown().await.unwrap();
+        drop(cow);
+        stdout_task.await.unwrap().unwrap();
+
+        let mut out_s = String::new();
+        stdout_read.read_to_string(&mut out_s).await.unwrap();
+        assert!(!out_s.contains("sk-secret-value-42"));
+        let mut err_s = String::new();
+        stderr_read.read_to_string(&mut err_s).await.unwrap();
+        assert!(!err_s.contains("sk-secret-value-42"));
+
+        drop(audit);
+        handle.shutdown().await.unwrap();
+
+        let raw = std::fs::read_to_string(&audit_path).unwrap();
+        assert!(!raw.contains("sk-secret-value-42"));
+        let events: Vec<AuditEvent> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AuditEvent::ToolCall {
+                tool_name,
+                decision: ToolDecision::Allow,
+                ..
+            } if tool_name == "read_file"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AuditEvent::ToolCall {
+                tool_name,
+                decision: ToolDecision::Deny,
+                ..
+            } if tool_name == "delete_file"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AuditEvent::PolicyViolation { kind, .. } if kind == "blocked_tool_call"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AuditEvent::PolicyViolation { kind, .. } if kind == "quarantined_stdout"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            AuditEvent::SecretRedacted {
+                stream: AuditStream::Stdout,
+                env_key,
+                count: 1,
+                ..
+            } if env_key == "API_KEY"
+        )));
+
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }

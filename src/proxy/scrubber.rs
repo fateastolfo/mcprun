@@ -6,6 +6,7 @@ use aho_corasick::{AhoCorasick, MatchKind};
 pub struct SecretScrubber {
     automaton: Option<AhoCorasick>,
     replacements: Vec<String>,
+    keys: Vec<String>,
 }
 
 impl SecretScrubber {
@@ -22,15 +23,18 @@ impl SecretScrubber {
             return Self {
                 automaton: None,
                 replacements: Vec::new(),
+                keys: Vec::new(),
             };
         }
 
         let mut patterns = Vec::with_capacity(entries.len());
         let mut replacements = Vec::with_capacity(entries.len());
+        let mut keys = Vec::with_capacity(entries.len());
 
         for (key, val) in entries {
             patterns.push(val);
             replacements.push(format!("[REDACTED:{key}]"));
+            keys.push(key.to_string());
         }
 
         let automaton = AhoCorasick::builder()
@@ -41,30 +45,58 @@ impl SecretScrubber {
         Self {
             automaton,
             replacements,
+            keys,
         }
     }
 
     pub fn scrub<'a>(&self, input: &'a str) -> Cow<'a, str> {
+        let (scrubbed, _) = self.scrub_inner(input, false);
+        scrubbed
+    }
+
+    pub fn scrub_with_counts<'a>(&self, input: &'a str) -> (Cow<'a, str>, Vec<(String, usize)>) {
+        self.scrub_inner(input, true)
+    }
+
+    fn scrub_inner<'a>(
+        &self,
+        input: &'a str,
+        collect_counts: bool,
+    ) -> (Cow<'a, str>, Vec<(String, usize)>) {
         let Some(ref ac) = self.automaton else {
-            return Cow::Borrowed(input);
+            return (Cow::Borrowed(input), Vec::new());
         };
 
         let mut matches = ac.find_iter(input).peekable();
         if matches.peek().is_none() {
-            return Cow::Borrowed(input);
+            return (Cow::Borrowed(input), Vec::new());
         }
 
         let mut out = String::with_capacity(input.len());
         let mut last_end = 0;
+        let mut counts: Vec<(usize, usize)> = Vec::new();
 
         for mat in matches {
+            let pat_idx = mat.pattern().as_usize();
             out.push_str(&input[last_end..mat.start()]);
-            out.push_str(&self.replacements[mat.pattern().as_usize()]);
+            out.push_str(&self.replacements[pat_idx]);
             last_end = mat.end();
+
+            if collect_counts {
+                if let Some(entry) = counts.iter_mut().find(|(idx, _)| *idx == pat_idx) {
+                    entry.1 += 1;
+                } else {
+                    counts.push((pat_idx, 1));
+                }
+            }
         }
 
         out.push_str(&input[last_end..]);
-        Cow::Owned(out)
+        let key_counts = counts
+            .into_iter()
+            .map(|(idx, count)| (self.keys[idx].clone(), count))
+            .collect();
+        (Cow::Owned(out), key_counts)
     }
 }
 

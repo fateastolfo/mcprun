@@ -10,6 +10,7 @@ mod supervisor;
 
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitCode;
+use std::time::Instant;
 
 use clap::Parser;
 use cli::{Cli, Commands};
@@ -17,6 +18,7 @@ use policy::SandboxPolicy;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+    let entry_time = Instant::now();
     let cli = Cli::parse();
     match cli.command {
         Commands::Run(args) => {
@@ -30,7 +32,7 @@ async fn main() -> ExitCode {
                 }
             };
 
-            match proxy::run(&policy).await {
+            match proxy::run_with_start_time(&policy, entry_time).await {
                 Ok(status) => {
                     if let Some(code) = status.code() {
                         ExitCode::from(code as u8)

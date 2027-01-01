@@ -141,6 +141,50 @@ impl ToolAcl {
     }
 }
 
+pub fn extract_tool_calls(frame: &str) -> Vec<(Option<Value>, String)> {
+    if !frame.contains("tools/call") && !frame.contains("\\u") {
+        return Vec::new();
+    }
+
+    let Ok(value) = serde_json::from_str::<Value>(frame) else {
+        return Vec::new();
+    };
+
+    let mut calls = Vec::new();
+    match value {
+        Value::Object(ref obj) => {
+            if let Some(call) = extract_tool_call_from_obj(obj) {
+                calls.push(call);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                if let Some(obj) = item.as_object()
+                    && let Some(call) = extract_tool_call_from_obj(obj)
+                {
+                    calls.push(call);
+                }
+            }
+        }
+        _ => {}
+    }
+    calls
+}
+
+fn extract_tool_call_from_obj(obj: &serde_json::Map<String, Value>) -> Option<(Option<Value>, String)> {
+    let method = obj.get("method").and_then(Value::as_str)?;
+    if method != "tools/call" {
+        return None;
+    }
+    let tool_name = obj
+        .get("params")
+        .and_then(|p| p.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("<unknown>")
+        .to_string();
+    Some((obj.get("id").cloned(), tool_name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
