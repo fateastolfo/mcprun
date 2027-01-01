@@ -111,7 +111,6 @@ pub async fn run_with_start_time(
         }
     };
 
-    let _ = (&mut stdin_task).await;
     let _ = (&mut stdout_task).await;
     let _ = (&mut stderr_task).await;
 
