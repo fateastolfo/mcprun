@@ -30,6 +30,7 @@ pub struct McprunConfig {
 pub struct DefaultsConfig {
     pub deny_net: Option<bool>,
     pub two_phase: Option<bool>,
+    pub audit_log: Option<PathBuf>,
     pub max_memory_mb: Option<u64>,
     pub max_processes: Option<u32>,
     pub redact_env_secrets: Option<bool>,
@@ -48,6 +49,7 @@ pub struct ServerConfig {
     pub allow_write: Vec<PathBuf>,
     pub deny_net: Option<bool>,
     pub two_phase: Option<bool>,
+    pub audit_log: Option<PathBuf>,
     #[serde(default)]
     pub allow_hosts: Vec<String>,
     #[serde(default)]

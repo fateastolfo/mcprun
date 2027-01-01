@@ -92,6 +92,8 @@ mod tests {
             denied_tools: Vec::new(),
             max_memory_bytes: None,
             max_processes: None,
+            audit_log: None,
+            server_name: None,
             command: "true".to_string(),
             args: Vec::new(),
         };

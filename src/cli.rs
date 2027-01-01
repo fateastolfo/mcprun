@@ -50,6 +50,9 @@ pub struct RunArgs {
     #[arg(long = "two-phase", alias = "offline")]
     pub two_phase: bool,
 
+    #[arg(long = "audit-log", value_name = "PATH")]
+    pub audit_log: Option<PathBuf>,
+
     #[arg(long = "profile", value_enum, value_name = "PROFILE")]
     pub profile: Option<ProfileArg>,
 
@@ -176,6 +179,7 @@ mod tests {
         assert!(args.allow_write.is_empty());
         assert!(!args.deny_net);
         assert!(!args.two_phase);
+        assert_eq!(args.audit_log, None);
         assert_eq!(args.profile, None);
         assert!(!args.unsafe_allow_sensitive);
     }

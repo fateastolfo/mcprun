@@ -382,6 +382,8 @@ mod tests {
             denied_tools: Vec::new(),
             max_memory_bytes: None,
             max_processes: None,
+            audit_log: None,
+            server_name: None,
             command: command.to_string(),
             args: args.into_iter().map(String::from).collect(),
         }

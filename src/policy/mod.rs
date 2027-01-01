@@ -44,6 +44,8 @@ pub struct SandboxPolicy {
     pub denied_tools: Vec<String>,
     pub max_memory_bytes: Option<u64>,
     pub max_processes: Option<u32>,
+    pub audit_log: Option<PathBuf>,
+    pub server_name: Option<String>,
     pub command: String,
     pub args: Vec<String>,
 }
@@ -422,6 +424,19 @@ impl SandboxPolicy {
             .map(|s| s.denied_tools.clone())
             .unwrap_or_default();
 
+        let audit_log = args
+            .audit_log
+            .or_else(|| {
+                selected_server
+                    .and_then(|s| s.audit_log.as_ref())
+                    .map(|p| resolve_config_path(p, config_dir))
+            })
+            .or_else(|| {
+                defaults
+                    .and_then(|d| d.audit_log.as_ref())
+                    .map(|p| resolve_config_path(p, config_dir))
+            });
+
         Ok(Self {
             read_only_paths,
             read_write_paths,
@@ -435,6 +450,8 @@ impl SandboxPolicy {
             denied_tools,
             max_memory_bytes,
             max_processes,
+            audit_log,
+            server_name: server_name_for_store,
             command,
             args: cmd_args,
         })
@@ -496,18 +513,20 @@ pub(crate) fn discover_config(
     }))
 }
 
+fn resolve_config_path(path: &Path, config_dir: Option<&Path>) -> PathBuf {
+    if path.is_relative()
+        && let Some(dir) = config_dir
+    {
+        dir.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 fn resolve_config_paths(paths: &[PathBuf], config_dir: Option<&Path>) -> Vec<PathBuf> {
     paths
         .iter()
-        .map(|p| {
-            if p.is_relative()
-                && let Some(dir) = config_dir
-            {
-                dir.join(p)
-            } else {
-                p.clone()
-            }
-        })
+        .map(|p| resolve_config_path(p, config_dir))
         .collect()
 }
 
@@ -744,6 +763,7 @@ mod tests {
             allow_write: Vec::new(),
             deny_net: false,
             two_phase: false,
+            audit_log: None,
             profile: None,
             unsafe_allow_sensitive: false,
             max_memory_mb: None,
